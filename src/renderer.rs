@@ -25,6 +25,9 @@ const RENDER_TICK_DURATION_IN_MILLIS: u64 = 17;
 const TOP_PANEL_PERC: u16 = 70;
 const TOP_LEFT_PANEL_PERC: u16 = 60;
 
+// keyboard controls shown on the bottom line; keep in sync with Game::handle_key_event()
+const CONTROLS_BANNER: &str = "Q = Quit | [ = Fewer Moles | ] = More Moles";
+
 #[derive(Debug)]
 // screen layout
 struct Screen {
@@ -206,14 +209,19 @@ impl Drop for Renderer {
 
 // draw a frame to the screen
 fn render(frame: &mut Frame, screen: &Screen) {
-    // slice screen
+    // reserve the bottom line for the controls banner
+    let [panels_area, banner_area] =
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
+    frame.render_widget(CONTROLS_BANNER, banner_area);
+
+    // slice remaining screen
     let screen_layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints(vec![
             Constraint::Percentage(screen.top_panel_percent),
             Constraint::Percentage(screen.bottom_panel_percent),
         ])
-        .split(frame.area());
+        .split(panels_area);
 
     // split top pane into game areas (Garden & Journal)
     let game_layout = Layout::default()
@@ -268,5 +276,28 @@ fn render(frame: &mut Frame, screen: &Screen) {
                 game_display.render(frame, area, &snapshot);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn controls_banner_is_on_the_bottom_line_below_the_panels() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 21)).unwrap();
+
+        terminal
+            .draw(|frame| render(frame, &Screen::new()))
+            .unwrap();
+
+        let screen = terminal.backend().to_string();
+        let lines: Vec<&str> = screen.lines().collect();
+        assert!(lines[20].contains(CONTROLS_BANNER));
+        // the other 20 lines keep the 70/30 split
+        assert!(lines[0].contains("Garden") && lines[0].contains("Journal"));
+        assert!(lines[14].contains("Debug"));
+        assert!(lines[19].contains('╰'));
     }
 }
