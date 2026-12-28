@@ -30,10 +30,11 @@ const GAME_TICK_DURATION_IN_MILLIS: u64 = 50;
 //  (if moles travel between holes eventually)
 const GAME_DEFAULT_NUM_MOLES: u64 = 8;
 const GAME_DEFAULT_NUM_HOLES: u64 = 8;
+// the maximum is the most that fit an 80x24 terminal with a mound around every hole
 const MIN_MOLES: u64 = 5;
-const MAX_MOLES: u64 = 128;
+const MAX_MOLES: u64 = 25;
 pub const MIN_HOLES: u64 = 5;
-pub const MAX_HOLES: u64 = 128;
+pub const MAX_HOLES: u64 = 25;
 
 const MOLE_NAME_FILE: &str = "./mole_names.txt";
 
@@ -401,6 +402,18 @@ mod tests {
         assert_eq!(game.moles.len(), 9);
         assert_eq!(game.holes.len(), 9);
         assert_each_mole_has_its_own_hole(&game);
+    }
+
+    #[test]
+    fn right_bracket_stops_at_the_most_holes_that_fit() {
+        let mut game = new_game();
+
+        for _ in 0..200 {
+            press(&mut game, ']');
+        }
+
+        assert_eq!(game.moles.len(), 25);
+        assert_eq!(game.holes.len(), 25);
     }
 
     #[test]

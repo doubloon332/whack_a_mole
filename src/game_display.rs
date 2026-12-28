@@ -20,6 +20,51 @@ struct HoleArt {
 const HOLE_ART: &[HoleArt] = &[
     HoleArt {
         mound: &[
+            r"/‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾\",
+            r"/: . : . : . : . : . : . :\",
+            r"/ . : . : . : . : . : . : . \",
+            r"/. : . : . : . : . : . : . : .\",
+            r"/ : . : . : . : . : . : . : . : \",
+            r"/.:.:.:(___________________):.:.:.\",
+        ],
+        mole: &[
+            r"()‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾()",
+            r"/                 \",
+            r"|                 |",
+            r"|    o       o    |",
+            r"|                 |",
+            r"|        ^        |",
+            r"|        ω        |",
+            r"\               /",
+            r"|               |",
+            r"/               \",
+            r"(uuuuu)       (uuuuu)",
+        ],
+        front: r"\_: . : . : . : . : . : . : . :_/",
+    },
+    HoleArt {
+        mound: &[
+            r"/‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾\",
+            r"/ : . : . : . : . : \",
+            r"/: . : . : . : . : . :\",
+            r"/ . : . : . : . : . : . \",
+            r"/.:.:(_______________):.:.\",
+        ],
+        mole: &[
+            r"()‾‾‾‾‾‾‾‾‾‾‾()",
+            r"/             \",
+            r"|   o     o   |",
+            r"|             |",
+            r"|      ^      |",
+            r"|      ω      |",
+            r"\           /",
+            r"/           \",
+            r"(uuuu)     (uuuu)",
+        ],
+        front: r"\_: . : . : . : . : . :_/",
+    },
+    HoleArt {
+        mound: &[
             r"/‾‾‾‾‾‾‾‾‾‾‾‾‾\",
             r"/.: . : . : . :.\",
             r"/.:. . . : . . .:.\",
@@ -58,13 +103,23 @@ const HOLE_ART: &[HoleArt] = &[
         front: r"\_:.:.:_/",
     },
     HoleArt {
-        mound: &[r"/.(___).\"],
+        mound: &[r"/‾‾‾‾‾‾‾‾‾\", r"/.(_______).\"],
+        mole: &["()‾‾‾()", "(u o^o u)"],
+        front: r"\_:.:.:.:_/",
+    },
+    HoleArt {
+        mound: &[r"/‾‾‾‾‾\", r"/.(___).\"],
         mole: &["()‾()", "(o^o)"],
         front: r"\_:.:_/",
     },
     HoleArt {
-        mound: &["(_______)"],
-        mole: &[r"/‾‾‾‾‾\", " o ^ o "],
+        mound: &[r"/‾‾‾‾‾‾‾\", r"/(_______)\"],
+        mole: &["()‾‾‾()", "(u o^o u)"],
+        front: "",
+    },
+    HoleArt {
+        mound: &[r"/‾‾‾\", r"/(___)\"],
+        mole: &["()‾()", "(o^o)"],
         front: "",
     },
     HoleArt {
@@ -84,6 +139,9 @@ const HOLE_ART: &[HoleArt] = &[
     },
 ];
 
+// smallest gap between neighboring holes, in columns
+const MIN_GAP: u16 = 2;
+
 const TINY_HOLE_ART: HoleArt = HoleArt {
     mound: &["○"],
     mole: &["●"],
@@ -94,7 +152,7 @@ impl HoleArt {
     fn for_space(width: u16, height: u16) -> &'static Self {
         HOLE_ART
             .iter()
-            .find(|art| art.width() <= width && art.height() <= height)
+            .find(|art| art.width() + MIN_GAP <= width && art.height() <= height)
             .unwrap_or(&TINY_HOLE_ART)
     }
 
@@ -167,7 +225,7 @@ impl GameDisplay {
             let opening = top + art.mole.len() as u16 - 1;
 
             // Join the grass to the previous mound without crossing either rim.
-            if hole.pos_x > 0 && !art.front.is_empty() {
+            if hole.pos_x > 0 && art.mound.len() > 1 {
                 let gap = center_x(hole.pos_x - 1) + radius + 1..x - radius;
                 for (i, col) in gap.enumerate() {
                     let blade = if i % 3 == 1 { 'v' } else { '_' };
@@ -301,6 +359,39 @@ mod tests {
     }
 
     #[test]
+    fn every_supported_count_has_spaced_out_mounds_at_80_by_24() {
+        for num_holes in MIN_HOLES..=MAX_HOLES {
+            let (columns, rows) = board_size(&board(num_holes, |_| false));
+            let (width, height) = (GARDEN.width / columns, GARDEN.height / rows);
+
+            let art = HoleArt::for_space(width, height);
+
+            assert!(art.mound.len() > 1, "{num_holes} holes have no mounds");
+            assert!(art.width() + 2 <= width, "{num_holes} holes are cramped");
+        }
+    }
+
+    #[test]
+    fn default_board_scales_to_leave_small_gaps() {
+        // the Garden on 80x24, 100x30, 120x40, 160x50 & 200x60 terminals
+        for (width, height) in [(46, 14), (58, 18), (70, 25), (94, 32), (118, 39)] {
+            let (columns, rows) = board_size(&board(8, |_| false));
+
+            let art = HoleArt::for_space(width / columns, height / rows);
+
+            let gap = width / columns - art.width();
+            assert!((2..=4).contains(&gap), "{width}x{height} has gaps of {gap}");
+        }
+    }
+
+    #[test]
+    fn crowded_mounds_are_joined_by_grass() {
+        let lines = draw(GARDEN, &board(20, |_| false));
+
+        assert!(lines[1].contains(r"(___)\_v/(___)"), "{:?}", lines[1]);
+    }
+
+    #[test]
     fn every_hole_is_drawn_whole_at_every_supported_count() {
         for num_holes in MIN_HOLES..=MAX_HOLES {
             let empty = draw(GARDEN, &board(num_holes, |_| false));
@@ -315,7 +406,7 @@ mod tests {
     #[test]
     fn holes_are_still_drawn_when_rows_outnumber_lines() {
         for (width, height) in [(34, 11), (22, 6), (10, 2), (1, 1)] {
-            let lines = draw(Rect::new(0, 0, width, height), &board(128, |_| false));
+            let lines = draw(Rect::new(0, 0, width, height), &board(MAX_HOLES, |_| false));
 
             assert!(count(&lines, &[')', '○']) > 0, "{width}x{height} is blank");
         }
