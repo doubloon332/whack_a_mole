@@ -7,7 +7,8 @@ use std::time::Duration;
 pub struct GameConfig {
     pub mole_hp: u32,
     pub whacker_damage: u32, // taken off a mole's HP by each hit
-    pub max_escapes: u32,    // more escapes than this in one level loses the game
+    pub points_per_whack: u32,
+    pub max_escapes: u32, // only shown for now; the losing rule will come from play testing
     pub mole_timings: MoleTimings,
 }
 
@@ -16,6 +17,7 @@ impl Default for GameConfig {
         Self {
             mole_hp: 100,
             whacker_damage: 50,
+            points_per_whack: 100,
             max_escapes: 10,
             mole_timings: MoleTimings::default(),
         }

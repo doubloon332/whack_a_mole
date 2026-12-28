@@ -48,6 +48,8 @@ pub struct Game {
     exit: bool,
     tick_duration: u64,
     config: GameConfig,
+    score: u32,
+    escapes: u32,
     pub num_moles: u64,
     pub num_holes: u64,
     moles: Vec<Mole>,
@@ -73,6 +75,8 @@ impl Game {
         Self {
             exit: false,
             tick_duration: GAME_TICK_DURATION_IN_MILLIS,
+            score: 0,
+            escapes: 0,
             num_moles: GAME_DEFAULT_NUM_MOLES,
             num_holes: GAME_DEFAULT_NUM_HOLES,
             moles: init_moles(GAME_DEFAULT_NUM_MOLES, &config),
@@ -164,14 +168,39 @@ impl Game {
         };
     }
 
-    // for now a click only reports what's under it
     fn handle_mouse_event(&mut self, mouse_event: MouseEvent) {
         if mouse_event.kind == MouseEventKind::Down(MouseButton::Left) {
             let position = Position::new(mouse_event.column, mouse_event.row);
-            match self.mole_at(position) {
-                Some(index) => tracing::info!("Clicked on {}'s hole", self.moles[index].name),
-                None => tracing::info!("Clicked at {position}, not on a hole"),
+            if let Some(index) = self.mole_at(position) {
+                self.whack(index, Instant::now());
             }
+        }
+    }
+
+    // bring the whacker down on a mole's hole; a hit counts as soon as the mole starts to rise, which
+    // is a little before its first line is drawn
+    fn whack(&mut self, index: usize, now: Instant) {
+        let mole = &mut self.moles[index];
+        if mole.height == 0.0 {
+            self.event_buffer.push(GameEvent::Missed);
+            return;
+        }
+
+        let damage = self.config.whacker_damage;
+        mole.hp = mole.hp.saturating_sub(damage);
+        self.event_buffer.push(GameEvent::MoleHit {
+            name: mole.name.clone(),
+            damage,
+            hp_left: mole.hp,
+        });
+        if mole.hp == 0 {
+            self.event_buffer.push(GameEvent::MoleWhacked {
+                name: mole.name.clone(),
+            });
+            self.score = self.score.saturating_add(self.config.points_per_whack);
+            let name = self.get_mole_name();
+            self.moles[index].replace_whacked(&self.config, name, now);
+            self.queue_board_update();
         }
     }
 
@@ -235,6 +264,8 @@ impl Game {
 
     // replace all moles & holes to match the current counts
     fn rebuild_board(&mut self) {
+        self.score = 0;
+        self.escapes = 0;
         self.moles = init_moles(self.num_moles, &self.config);
         self.holes = init_holes(self.num_holes);
         self.name_and_assign_moles();
@@ -243,11 +274,18 @@ impl Game {
 
     // raise or lower every mole that's moving, telling the Renderer if anything changed
     fn update_moles(&mut self, now: Instant) {
-        let mut any_moved = false;
+        let mut board_changed = false;
         for mole in &mut self.moles {
-            any_moved |= mole.update(now);
+            let update = mole.update(now);
+            board_changed |= update.height_changed || update.escapes > 0;
+            self.escapes = self.escapes.saturating_add(update.escapes);
+            for _ in 0..update.escapes {
+                self.event_buffer.push(GameEvent::MoleEscaped {
+                    name: mole.name.clone(),
+                });
+            }
         }
-        if any_moved {
+        if board_changed {
             self.queue_board_update();
         }
     }
@@ -270,7 +308,12 @@ impl Game {
         self.panel_update_buffer
             .push(RenderMessage::Panel(PanelUpdate {
                 target: PanelKind::Game,
-                op: PanelOps::Game(GamePanelOp::Replace(BoardSnapshot { holes })),
+                op: PanelOps::Game(GamePanelOp::Replace(BoardSnapshot {
+                    holes,
+                    score: self.score,
+                    escapes: self.escapes,
+                    max_escapes: self.config.max_escapes,
+                })),
             }));
     }
 
@@ -308,17 +351,26 @@ impl Game {
 
     // get a random mole name from the list
     fn get_mole_name(&mut self) -> String {
-        let index = rand::random_range(0..self.mole_names.len());
-        let name = String::from(&self.mole_names[index]);
-
-        // remove to prevent name re-use, re-up all names from file if we're out
-        self.mole_names.remove(index);
-        if self.mole_names.len() == 0 {
+        let index = self.pick_unused_name().unwrap_or_else(|| {
             tracing::info!("Ran out of mole names, reloading from {}", MOLE_NAME_FILE);
             self.mole_names = read_mole_names(MOLE_NAME_FILE);
-        };
+            self.pick_unused_name()
+                .expect("there should be more names than moles")
+        });
 
-        name
+        // remove to prevent name re-use
+        self.mole_names.swap_remove(index)
+    }
+
+    // index of a random name that no mole on the board has
+    fn pick_unused_name(&self) -> Option<usize> {
+        (0..self.mole_names.len())
+            .filter(|&i| {
+                self.moles
+                    .iter()
+                    .all(|mole| mole.name != self.mole_names[i])
+            })
+            .choose(&mut rand::rng())
     }
 
     fn shutdown(&mut self) {
@@ -381,6 +433,7 @@ fn read_mole_names(filename: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mole::MoleStage;
     use ratatui::layout::Rect;
     use std::collections::HashSet;
 
@@ -400,6 +453,132 @@ mod tests {
         game
     }
 
+    fn target_game() -> Game {
+        let mut game = new_game();
+        game.moles.truncate(1);
+        game.moles[0].hole_index = 0;
+        game.moles[0].name = "Pip".into();
+        game.layout_rx = watch::channel(BoardLayout {
+            holes: vec![Rect::new(1, 1, 5, 3)],
+        })
+        .1;
+        game.event_buffer.clear();
+        game
+    }
+
+    fn click(game: &mut Game, column: u16) {
+        game.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row: 2,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        }));
+    }
+
+    #[test]
+    fn every_click_during_rise_up_and_sink_damages_the_mole() {
+        let mut game = target_game();
+        game.config.whacker_damage = 3;
+        let mut hp = game.config.mole_hp;
+        for stage in [MoleStage::Rising, MoleStage::Up, MoleStage::Sinking] {
+            let due = game.moles[0].stage_ends_at;
+            game.update_moles(due + Duration::from_millis(1));
+            assert_eq!(game.moles[0].stage, stage);
+            for _ in 0..2 {
+                click(&mut game, 2);
+                hp -= 3;
+                assert_eq!(game.moles[0].hp, hp);
+                assert_eq!(
+                    game.event_buffer.pop(),
+                    Some(GameEvent::MoleHit {
+                        name: "Pip".into(),
+                        damage: 3,
+                        hp_left: hp,
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_clicks_inside_a_hidden_moles_hole_miss() {
+        let mut game = target_game();
+        click(&mut game, 6);
+        assert!(game.event_buffer.is_empty());
+        click(&mut game, 2);
+        assert_eq!(game.event_buffer, [GameEvent::Missed]);
+    }
+
+    #[test]
+    fn lethal_hit_hides_the_mole_until_a_fresh_one_rises() {
+        let mut game = target_game();
+        game.moles[0].hp = 1;
+        game.config.whacker_damage = 7;
+        game.config.points_per_whack = 37;
+        game.mole_names = vec!["Dot".into()];
+        game.moles[0].stage_ends_at = Instant::now() - Duration::from_millis(10);
+        game.update_moles(Instant::now());
+        let before = Instant::now();
+        click(&mut game, 2);
+        let after = Instant::now();
+        click(&mut game, 2);
+        assert_eq!(
+            game.event_buffer,
+            [
+                GameEvent::MoleHit {
+                    name: "Pip".into(),
+                    damage: 7,
+                    hp_left: 0
+                },
+                GameEvent::MoleWhacked { name: "Pip".into() },
+                GameEvent::Missed,
+            ]
+        );
+        assert_eq!(last_board(&game).holes[0].mole_height, 0.0);
+        assert_eq!(last_board(&game).score, 37);
+        assert_eq!(last_board(&game).escapes, 0);
+        let due = game.moles[0].stage_ends_at;
+        assert!(due >= before + *game.config.mole_timings.down.start());
+        assert!(due <= after + *game.config.mole_timings.down.end());
+        game.update_moles(due + Duration::from_millis(1));
+        let mole = &game.moles[0];
+        assert_eq!(mole.name, "Dot");
+        assert_eq!(mole.hp, game.config.mole_hp);
+        assert_eq!(mole.hole_index, 0);
+        assert!(mole.height > 0.0);
+        assert_eq!(game.event_buffer.len(), 3);
+    }
+
+    #[test]
+    fn late_tick_counts_each_sink_once_and_keeps_the_same_injured_mole() {
+        let mut game = target_game();
+        game.config.max_escapes = 1;
+        let mole = &mut game.moles[0];
+        let step = Duration::from_secs(1);
+        mole.timings.down = step..=step;
+        mole.timings.rise = step;
+        mole.timings.up = step..=step;
+        mole.timings.sink = step;
+        let up = mole.stage_ends_at + step;
+        game.update_moles(up);
+        click(&mut game, 2);
+        game.event_buffer.clear();
+        game.panel_update_buffer.clear();
+        game.update_moles(up + step * 8);
+        game.update_moles(up + step * 8);
+        assert_eq!(last_board(&game).escapes, 2);
+        assert_eq!(last_board(&game).max_escapes, 1);
+        assert_eq!(
+            game.event_buffer,
+            vec![GameEvent::MoleEscaped { name: "Pip".into() }; 2]
+        );
+        assert_eq!(game.moles[0].name, "Pip");
+        assert_eq!(
+            game.moles[0].hp,
+            game.config.mole_hp - game.config.whacker_damage
+        );
+    }
+
     fn press(game: &mut Game, key: char) {
         game.handle_key_event(KeyCode::Char(key).into());
     }
@@ -417,7 +596,35 @@ mod tests {
 
         assert_eq!(game.get_mole_name(), "Last");
 
+        assert!(!game.get_mole_name().is_empty());
         assert!(!game.mole_names.is_empty());
+    }
+
+    #[test]
+    fn a_new_name_is_never_one_already_on_the_board() {
+        for _ in 0..50 {
+            let mut game = new_game();
+            game.moles[0].name = "Pip".into();
+            game.moles[1].name = "Dot".into();
+            game.mole_names = vec!["Pip".into(), "Dot".into(), "Not on the board".into()];
+
+            assert_eq!(game.get_mole_name(), "Not on the board");
+
+            // only names on the board are left, so the full list is read again
+            let name = game.get_mole_name();
+            assert!(game.moles.iter().all(|mole| mole.name != name));
+        }
+    }
+
+    #[test]
+    fn the_name_file_has_no_repeats_and_enough_names_for_every_mole() {
+        let names = read_mole_names(MOLE_NAME_FILE);
+
+        let unique: HashSet<&String> = names.iter().collect();
+
+        assert_eq!(unique.len(), names.len());
+        assert!(names.len() > MAX_MOLES as usize);
+        assert!(names.iter().all(|name| !name.trim().is_empty()));
     }
 
     #[test]
@@ -606,6 +813,18 @@ mod tests {
         );
         assert_eq!(event_rx.recv().await, Some(GameEvent::Missed));
         assert!(game.event_buffer.is_empty());
+    }
+
+    #[test]
+    fn brackets_reset_both_counters() {
+        for key in ['[', ']'] {
+            let mut game = new_game();
+            game.score = 300;
+            game.escapes = 2;
+            press(&mut game, key);
+            let board = last_board(&game);
+            assert_eq!((board.score, board.escapes), (0, 0));
+        }
     }
 
     #[test]
