@@ -3,7 +3,9 @@
     "allow": [
       "Edit(/src/**)",
       "Bash(grep *)",
-      "Bash(cargo fmt --check)",
+      "Bash(git *)",
+      "Bash(cargo fmt)",
+      "Bash(cargo fmt *)",
       "Bash(cargo test)",
       "Bash(cargo test *)",
       "Bash(cargo build)",
