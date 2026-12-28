@@ -164,9 +164,9 @@ impl HoleArt {
         self.mole.len() as u16 + u16::from(!self.front.is_empty())
     }
 
-    // a line only shows once it's all the way out, so the whole mole shows only when fully up
+    // a line shows once it's at least half way out, so rising & sinking mirror each other
     fn visible_lines(&self, mole_height: f32) -> usize {
-        (mole_height * self.mole.len() as f32) as usize
+        (mole_height * self.mole.len() as f32).round() as usize
     }
 
     fn draw(&self, buf: &mut Buffer, x: u16, opening: u16, visible: usize) {
@@ -379,6 +379,15 @@ mod tests {
 
             assert_eq!(lines, ["", back, opening, front], "height {height}");
         }
+    }
+
+    #[test]
+    fn lines_show_once_they_are_half_way_out() {
+        let art = HOLE_ART.iter().find(|art| art.mole.len() == 2).unwrap();
+
+        let lines = [0.0, 0.2, 0.3, 0.7, 0.8, 1.0].map(|height| art.visible_lines(height));
+
+        assert_eq!(lines, [0, 0, 1, 1, 2, 2]);
     }
 
     #[test]

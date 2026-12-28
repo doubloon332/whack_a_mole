@@ -65,17 +65,18 @@ impl Mole {
         Self::default()
     }
 
-    // move on to the next stage if it's time to; returns whether the mole's height changed
+    // move on through any stages that have ended; returns whether the mole's height changed
     pub fn update(&mut self, now: Instant) -> bool {
-        if now >= self.stage_ends_at {
-            self.start_next_stage(now);
+        while now >= self.stage_ends_at {
+            self.start_next_stage();
         }
         let old_height = self.height;
         self.height = self.height_at(now);
         self.height != old_height
     }
 
-    fn start_next_stage(&mut self, now: Instant) {
+    // the next stage starts when the last one was due to end, so late updates don't cause drift
+    fn start_next_stage(&mut self) {
         let (stage, duration) = match self.stage {
             MoleStage::Down => (MoleStage::Rising, millis(RISE_TIME)),
             MoleStage::Rising => (
@@ -86,8 +87,8 @@ impl Mole {
             MoleStage::Sinking => (MoleStage::Down, random_millis(MIN_DOWN_TIME, MAX_DOWN_TIME)),
         };
         self.stage = stage;
-        self.stage_started_at = now;
-        self.stage_ends_at = now + duration;
+        self.stage_started_at = self.stage_ends_at;
+        self.stage_ends_at += duration;
     }
 
     fn height_at(&self, now: Instant) -> f32 {
@@ -209,14 +210,25 @@ mod tests {
     }
 
     #[test]
-    fn a_late_update_does_not_shorten_the_next_stage() {
+    fn late_updates_do_not_delay_the_schedule() {
         let mut mole = Mole::new();
-        let late = mole.stage_ends_at + Duration::from_secs(60);
+        let due = mole.stage_ends_at;
 
-        mole.update(late);
+        mole.update(due + millis(RISE_TIME / 2));
 
-        assert_eq!((mole.stage, mole.height), (MoleStage::Rising, 0.0));
-        assert_eq!(mole.stage_ends_at, late + millis(RISE_TIME));
+        assert_eq!((mole.stage, mole.height), (MoleStage::Rising, 0.5));
+        assert_eq!(mole.stage_ends_at, due + millis(RISE_TIME));
+    }
+
+    #[test]
+    fn a_very_late_update_catches_up_on_missed_stages() {
+        let mut mole = Mole::new();
+        let fully_up_at = mole.stage_ends_at + millis(RISE_TIME);
+
+        mole.update(fully_up_at + millis(1));
+
+        assert_eq!((mole.stage, mole.height), (MoleStage::Up, 1.0));
+        assert_eq!(mole.stage_started_at, fully_up_at);
     }
 
     // a mole that has just finished a stage

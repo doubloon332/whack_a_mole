@@ -23,7 +23,7 @@ use rand::random_range;
 use rand::seq::IteratorRandom;
 
 // game clock interval, short enough that the tallest mole art never skips a line
-pub const GAME_TICK_DURATION_IN_MILLIS: u64 = 10;
+pub const GAME_TICK_DURATION_IN_MILLIS: u64 = 16;
 
 // row of 3, row of 2, row of 3, like the classic
 // by default 1 mole per hole, but could change
