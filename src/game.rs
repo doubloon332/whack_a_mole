@@ -127,7 +127,7 @@ impl Game {
     // handle keypresses (from ratatui example code)
     fn handle_key_event(&mut self, key_event: KeyEvent) {
         match key_event.code {
-            KeyCode::Char('q') => self.shutdown(),
+            KeyCode::Char('q' | 'Q') => self.shutdown(),
             KeyCode::Char('[') => {
                 if self.num_moles > MIN_MOLES {
                     tracing::info!(
@@ -318,6 +318,17 @@ mod tests {
         assert_eq!(game.get_mole_name(), "Last");
 
         assert!(!game.mole_names.is_empty());
+    }
+
+    #[test]
+    fn q_quits_in_either_case() {
+        for key in ['q', 'Q'] {
+            let mut game = new_game();
+
+            press(&mut game, key);
+
+            assert!(game.exit, "{key} should quit");
+        }
     }
 
     #[test]

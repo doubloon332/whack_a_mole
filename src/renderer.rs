@@ -26,7 +26,7 @@ const TOP_PANEL_PERC: u16 = 70;
 const TOP_LEFT_PANEL_PERC: u16 = 60;
 
 // keyboard controls shown on the bottom line; keep in sync with Game::handle_key_event()
-const CONTROLS_BANNER: &str = "Q = Quit | [ = Fewer Moles | ] = More Moles";
+const CONTROLS_BANNER: &str = "Q = Quit | [ = Fewer moles and holes | ] = More moles and holes";
 
 #[derive(Debug)]
 // screen layout
@@ -212,7 +212,7 @@ fn render(frame: &mut Frame, screen: &Screen) {
     // reserve the bottom line for the controls banner
     let [panels_area, banner_area] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
-    frame.render_widget(CONTROLS_BANNER, banner_area);
+    frame.render_widget(Paragraph::new(CONTROLS_BANNER).centered(), banner_area);
 
     // slice remaining screen
     let screen_layout = Layout::default()
@@ -294,7 +294,8 @@ mod tests {
 
         let screen = terminal.backend().to_string();
         let lines: Vec<&str> = screen.lines().collect();
-        assert!(lines[20].contains(CONTROLS_BANNER));
+        let (left, right) = lines[20].split_once(CONTROLS_BANNER).unwrap();
+        assert!(left.len().abs_diff(right.len()) <= 1, "banner is centered");
         // the other 20 lines keep the 70/30 split
         assert!(lines[0].contains("Garden") && lines[0].contains("Journal"));
         assert!(lines[14].contains("Debug"));
