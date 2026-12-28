@@ -164,6 +164,11 @@ impl HoleArt {
         self.mole.len() as u16 + u16::from(!self.front.is_empty())
     }
 
+    // a line only shows once it's all the way out, so the whole mole shows only when fully up
+    fn visible_lines(&self, mole_height: f32) -> usize {
+        (mole_height * self.mole.len() as f32) as usize
+    }
+
     fn draw(&self, buf: &mut Buffer, x: u16, opening: u16, visible: usize) {
         let ground = |c| match c {
             '/' | '\\' | '‾' => GRASS,
@@ -232,8 +237,7 @@ impl GameDisplay {
                     buf[(col, opening)].set_char(blade).set_fg(GRASS);
                 }
             }
-            let visible = if hole.mole_up { art.mole.len() } else { 0 };
-            art.draw(buf, x, opening, visible);
+            art.draw(buf, x, opening, art.visible_lines(hole.mole_height));
         }
     }
 }
@@ -249,21 +253,23 @@ fn board_size(snapshot: &BoardSnapshot) -> (u16, u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::game::{MAX_HOLES, MIN_HOLES, init_holes};
+    use crate::game::{GAME_TICK_DURATION_IN_MILLIS, MAX_HOLES, MIN_HOLES, init_holes};
     use crate::message_format::HoleSnapshot;
+    use crate::mole::{Mole, MoleStage};
     use ratatui::{Terminal, backend::TestBackend};
+    use std::time::Duration;
 
     // inside of the Garden panel's border on an 80x24 terminal
     const GARDEN: Rect = Rect::new(0, 0, 46, 14);
 
-    fn board(num_holes: u64, mole_up: impl Fn(usize) -> bool) -> BoardSnapshot {
+    fn board(num_holes: u64, mole_height: impl Fn(usize) -> f32) -> BoardSnapshot {
         let holes = init_holes(num_holes)
             .iter()
             .enumerate()
             .map(|(i, h)| HoleSnapshot {
                 pos_x: h.pos_x,
                 pos_y: h.pos_y,
-                mole_up: mole_up(i),
+                mole_height: mole_height(i),
             })
             .collect();
         BoardSnapshot { holes }
@@ -288,7 +294,10 @@ mod tests {
 
     #[test]
     fn default_board_is_staggered_with_moles_popping_out_of_holes() {
-        let lines = draw(GARDEN, &board(8, |i| i == 0 || i == 3));
+        let lines = draw(
+            GARDEN,
+            &board(8, |i| if i == 0 || i == 3 { 1.0 } else { 0.0 }),
+        );
 
         assert_eq!(
             lines,
@@ -315,7 +324,7 @@ mod tests {
     fn large_garden_has_colored_moles_and_continuous_grass() {
         let mut terminal = Terminal::new(TestBackend::new(70, 25)).unwrap();
         terminal
-            .draw(|frame| GameDisplay::new().render(frame, frame.area(), &board(8, |_| true)))
+            .draw(|frame| GameDisplay::new().render(frame, frame.area(), &board(8, |_| 1.0)))
             .unwrap();
         let buf = terminal.backend().buffer();
         assert_eq!(buf[(11, 3)].fg, FACE);
@@ -359,9 +368,58 @@ mod tests {
     }
 
     #[test]
+    fn partly_raised_mole_is_covered_by_the_front_of_the_mound() {
+        let front = r"  \_:.:.:.:_/";
+        for (height, back, opening) in [
+            (0.0, r"  /‾‾‾‾‾‾‾‾‾\", r" /.(_______).\"),
+            (0.4, r"  /‾‾‾‾‾‾‾‾‾\", r" /.(()‾‾‾()).\"),
+            (0.7, r"  /‾()‾‾‾()‾\", r" /.((o ^ o)).\"),
+        ] {
+            let lines = draw(Rect::new(0, 0, 15, 4), &board(1, |_| height));
+
+            assert_eq!(lines, ["", back, opening, front], "height {height}");
+        }
+    }
+
+    #[test]
+    fn every_size_moves_one_line_at_a_time_evenly() {
+        let tick = Duration::from_millis(GAME_TICK_DURATION_IN_MILLIS);
+        for art in HOLE_ART.iter().chain([&TINY_HOLE_ART]) {
+            for before in [MoleStage::Down, MoleStage::Up] {
+                let mut mole = Mole {
+                    stage: before,
+                    ..Mole::new()
+                };
+                mole.update(mole.stage_ends_at);
+                let (start, end) = (mole.stage_started_at, mole.stage_ends_at);
+                let mut lines = art.visible_lines(mole.height);
+                let mut changes = vec![];
+
+                let mut now = start;
+                while now < end {
+                    now += tick;
+                    mole.update(now);
+                    let new_lines = art.visible_lines(mole.height);
+                    assert!(new_lines.abs_diff(lines) <= 1, "skipped a line");
+                    if new_lines != lines {
+                        changes.push(now);
+                    }
+                    lines = new_lines;
+                }
+
+                assert_eq!(changes.len(), art.mole.len());
+                let line_time = (end - start) / art.mole.len() as u32;
+                for pair in changes.windows(2) {
+                    assert!((pair[1] - pair[0]).abs_diff(line_time) <= tick);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn every_supported_count_has_spaced_out_mounds_at_80_by_24() {
         for num_holes in MIN_HOLES..=MAX_HOLES {
-            let (columns, rows) = board_size(&board(num_holes, |_| false));
+            let (columns, rows) = board_size(&board(num_holes, |_| 0.0));
             let (width, height) = (GARDEN.width / columns, GARDEN.height / rows);
 
             let art = HoleArt::for_space(width, height);
@@ -375,7 +433,7 @@ mod tests {
     fn default_board_scales_to_leave_small_gaps() {
         // the Garden on 80x24, 100x30, 120x40, 160x50 & 200x60 terminals
         for (width, height) in [(46, 14), (58, 18), (70, 25), (94, 32), (118, 39)] {
-            let (columns, rows) = board_size(&board(8, |_| false));
+            let (columns, rows) = board_size(&board(8, |_| 0.0));
 
             let art = HoleArt::for_space(width / columns, height / rows);
 
@@ -386,7 +444,7 @@ mod tests {
 
     #[test]
     fn crowded_mounds_are_joined_by_grass() {
-        let lines = draw(GARDEN, &board(20, |_| false));
+        let lines = draw(GARDEN, &board(20, |_| 0.0));
 
         assert!(lines[1].contains(r"(___)\_v/(___)"), "{:?}", lines[1]);
     }
@@ -394,11 +452,11 @@ mod tests {
     #[test]
     fn every_hole_is_drawn_whole_at_every_supported_count() {
         for num_holes in MIN_HOLES..=MAX_HOLES {
-            let empty = draw(GARDEN, &board(num_holes, |_| false));
+            let empty = draw(GARDEN, &board(num_holes, |_| 0.0));
             assert_eq!(count(&empty, &[')', '○']), num_holes);
             assert_eq!(count(&empty, &['^', 'M', '●']), 0);
 
-            let raised = draw(GARDEN, &board(num_holes, |_| true));
+            let raised = draw(GARDEN, &board(num_holes, |_| 1.0));
             assert_eq!(count(&raised, &['^', 'M', '●']), num_holes);
         }
     }
@@ -406,7 +464,7 @@ mod tests {
     #[test]
     fn holes_are_still_drawn_when_rows_outnumber_lines() {
         for (width, height) in [(34, 11), (22, 6), (10, 2), (1, 1)] {
-            let lines = draw(Rect::new(0, 0, width, height), &board(MAX_HOLES, |_| false));
+            let lines = draw(Rect::new(0, 0, width, height), &board(MAX_HOLES, |_| 0.0));
 
             assert!(count(&lines, &[')', '○']) > 0, "{width}x{height} is blank");
         }
@@ -414,7 +472,7 @@ mod tests {
 
     #[test]
     fn board_without_holes_is_blank() {
-        let lines = draw(GARDEN, &board(0, |_| false));
+        let lines = draw(GARDEN, &board(0, |_| 0.0));
 
         assert!(lines.iter().all(|line| line.is_empty()));
     }

@@ -317,7 +317,7 @@ mod tests {
         let hole = HoleSnapshot {
             pos_x: 0,
             pos_y: 0,
-            mole_up: true,
+            mole_height: 1.0,
         };
         let empty = draw_lines(&screen);
 

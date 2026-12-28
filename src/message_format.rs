@@ -27,11 +27,11 @@ pub struct BoardSnapshot {
 }
 
 #[derive(Debug, Clone)]
-// a hole's position on the board & whether a mole is currently up in it
+// a hole's position on the board & how far out its mole is
 pub struct HoleSnapshot {
     pub pos_x: u16,
     pub pos_y: u16,
-    pub mole_up: bool,
+    pub mole_height: f32, // 0.0 (hidden) to 1.0 (fully up)
 }
 
 #[derive(Debug)]

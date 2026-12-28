@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 use rand::random_range;
 use rand::seq::IteratorRandom;
 
-// game clock interval
-const GAME_TICK_DURATION_IN_MILLIS: u64 = 50;
+// game clock interval, short enough that the tallest mole art never skips a line
+pub const GAME_TICK_DURATION_IN_MILLIS: u64 = 10;
 
 // row of 3, row of 2, row of 3, like the classic
 // by default 1 mole per hole, but could change
@@ -191,7 +191,7 @@ impl Game {
         self.queue_board_update();
     }
 
-    // pop up or hide every mole that's due, telling the Renderer if anything changed
+    // raise or lower every mole that's moving, telling the Renderer if anything changed
     fn update_moles(&mut self, now: Instant) {
         let mut any_moved = false;
         for mole in &mut self.moles {
@@ -210,11 +210,11 @@ impl Game {
             .map(|hole| HoleSnapshot {
                 pos_x: hole.pos_x,
                 pos_y: hole.pos_y,
-                mole_up: false,
+                mole_height: 0.0,
             })
             .collect();
-        for mole in self.moles.iter().filter(|mole| mole.is_up) {
-            holes[mole.hole_index].mole_up = true;
+        for mole in &self.moles {
+            holes[mole.hole_index].mole_height = mole.height;
         }
 
         self.panel_update_buffer
@@ -458,33 +458,36 @@ mod tests {
                 (2, 2)
             ]
         );
-        assert!(board.holes.iter().all(|h| !h.mole_up));
+        assert!(board.holes.iter().all(|h| h.mole_height == 0.0));
     }
 
     #[test]
-    fn only_the_hole_whose_mole_is_due_changes() {
+    fn only_the_hole_whose_mole_is_rising_changes() {
         let mut game = new_game();
         let now = Instant::now();
         for mole in &mut game.moles {
-            mole.next_move_at = now + Duration::from_secs(1);
+            mole.stage_ends_at = now + Duration::from_secs(10);
         }
-        game.moles[3].next_move_at = now;
+        game.moles[3].stage_ends_at = now;
 
         game.update_moles(now);
+        let halfway = now + (game.moles[3].stage_ends_at - now) / 2;
+        game.update_moles(halfway);
 
-        let due_hole = game.moles[3].hole_index;
+        let rising_hole = game.moles[3].hole_index;
         for (i, hole) in last_board(&game).holes.iter().enumerate() {
-            assert_eq!(hole.mole_up, i == due_hole, "hole {i}");
+            let expected = if i == rising_hole { 0.5 } else { 0.0 };
+            assert_eq!(hole.mole_height, expected, "hole {i}");
         }
     }
 
     #[test]
-    fn no_update_is_queued_while_no_mole_is_due() {
+    fn no_update_is_queued_while_no_mole_is_moving() {
         let mut game = new_game();
         game.panel_update_buffer.clear();
         let now = Instant::now();
         for mole in &mut game.moles {
-            mole.next_move_at = now + Duration::from_millis(1);
+            mole.stage_ends_at = now + Duration::from_millis(1);
         }
 
         game.update_moles(now);
@@ -500,6 +503,29 @@ mod tests {
             press(&mut game, key);
 
             assert_eq!(last_board(&game).holes.len(), num_holes);
+        }
+    }
+
+    #[test]
+    fn brackets_reset_the_board_at_any_stage() {
+        for (key, num_holes) in [('[', 7), (']', 9)] {
+            for stages_passed in 1..=4 {
+                let mut game = new_game();
+                for mole in &mut game.moles {
+                    for _ in 0..stages_passed {
+                        mole.update(mole.stage_ends_at);
+                    }
+                    let halfway = (mole.stage_ends_at - mole.stage_started_at) / 2;
+                    mole.update(mole.stage_started_at + halfway);
+                }
+
+                press(&mut game, key);
+
+                let holes = &last_board(&game).holes;
+                assert_eq!(holes.len(), num_holes);
+                assert!(holes.iter().all(|h| h.mole_height == 0.0));
+                assert_each_mole_has_its_own_hole(&game);
+            }
         }
     }
 }
