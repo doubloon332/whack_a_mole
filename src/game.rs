@@ -1,7 +1,9 @@
 // Game - manages the game state, i.e. moles, whacker, gameboard, run loop, etc
 
 use crate::hole::Hole;
-use crate::message_format::RenderMessage;
+use crate::message_format::{
+    BoardSnapshot, GamePanelOp, HoleSnapshot, PanelKind, PanelOps, PanelUpdate, RenderMessage,
+};
 use crate::mole::Mole;
 
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind};
@@ -15,7 +17,7 @@ use tracing;
 use std::fs::File;
 use std::io;
 use std::io::{BufReader, prelude::*};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rand::random_range;
 use rand::seq::IteratorRandom;
@@ -30,8 +32,8 @@ const GAME_DEFAULT_NUM_MOLES: u64 = 8;
 const GAME_DEFAULT_NUM_HOLES: u64 = 8;
 const MIN_MOLES: u64 = 5;
 const MAX_MOLES: u64 = 128;
-const MIN_HOLES: u64 = 5;
-const MAX_HOLES: u64 = 128;
+pub const MIN_HOLES: u64 = 5;
+pub const MAX_HOLES: u64 = 128;
 
 const MOLE_NAME_FILE: &str = "./mole_names.txt";
 
@@ -74,6 +76,7 @@ impl Game {
             self.num_holes
         );
         self.name_and_assign_moles();
+        self.queue_board_update();
     }
 
     pub async fn run(mut self) -> Result<(), io::Error> {
@@ -90,7 +93,10 @@ impl Game {
         // act on game tick or keypress, whichever comes first
         while !self.exit {
             tokio::select! {
-                _ = interval.tick() => self.update_game_display().await?,
+                _ = interval.tick() => {
+                    self.update_moles(Instant::now());
+                    self.update_game_display().await?;
+                }
                 maybe_event = events.next() => {
                     match maybe_event {
                         Some(Ok(event)) => self.handle_event(event),
@@ -181,6 +187,40 @@ impl Game {
         self.moles = init_moles(self.num_moles);
         self.holes = init_holes(self.num_holes);
         self.name_and_assign_moles();
+        self.queue_board_update();
+    }
+
+    // pop up or hide every mole that's due, telling the Renderer if anything changed
+    fn update_moles(&mut self, now: Instant) {
+        let mut any_moved = false;
+        for mole in &mut self.moles {
+            any_moved |= mole.update(now);
+        }
+        if any_moved {
+            self.queue_board_update();
+        }
+    }
+
+    // queue the current board to be sent to the Renderer on the next tick
+    fn queue_board_update(&mut self) {
+        let mut holes: Vec<HoleSnapshot> = self
+            .holes
+            .iter()
+            .map(|hole| HoleSnapshot {
+                pos_x: hole.pos_x,
+                pos_y: hole.pos_y,
+                mole_up: false,
+            })
+            .collect();
+        for mole in self.moles.iter().filter(|mole| mole.is_up) {
+            holes[mole.hole_index].mole_up = true;
+        }
+
+        self.panel_update_buffer
+            .push(RenderMessage::Panel(PanelUpdate {
+                target: PanelKind::Game,
+                op: PanelOps::Game(GamePanelOp::Replace(BoardSnapshot { holes })),
+            }));
     }
 
     // give each mole a name and put it in a hole
@@ -243,11 +283,11 @@ fn init_moles(num_moles: u64) -> Vec<Mole> {
 }
 
 // generate holes
-fn init_holes(num_holes: u64) -> Vec<Hole> {
+pub fn init_holes(num_holes: u64) -> Vec<Hole> {
     tracing::info!("Generating {} holes", num_holes);
 
     // top row width in holes - total number squared & rounded up
-    let holes_wide = (num_holes as f64).sqrt().ceil() as i64;
+    let holes_wide = (num_holes as f64).sqrt().ceil() as u16;
     let mut holes = vec![];
 
     let mut x_count = 0;
@@ -372,5 +412,81 @@ mod tests {
         press(&mut game, ']');
 
         assert_eq!(game.mole_names.len(), names_before);
+    }
+
+    // the most recent board queued for the Garden panel
+    fn last_board(game: &Game) -> &BoardSnapshot {
+        match game.panel_update_buffer.last() {
+            Some(RenderMessage::Panel(PanelUpdate {
+                target: PanelKind::Game,
+                op: PanelOps::Game(GamePanelOp::Replace(board)),
+            })) => board,
+            other => panic!("expected a board update, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn init_queues_the_staggered_board_with_all_moles_down() {
+        let game = new_game();
+
+        let board = last_board(&game);
+
+        let positions: Vec<_> = board.holes.iter().map(|h| (h.pos_x, h.pos_y)).collect();
+        assert_eq!(
+            positions,
+            [
+                (0, 0),
+                (1, 0),
+                (2, 0),
+                (0, 1),
+                (1, 1),
+                (0, 2),
+                (1, 2),
+                (2, 2)
+            ]
+        );
+        assert!(board.holes.iter().all(|h| !h.mole_up));
+    }
+
+    #[test]
+    fn only_the_hole_whose_mole_is_due_changes() {
+        let mut game = new_game();
+        let now = Instant::now();
+        for mole in &mut game.moles {
+            mole.next_move_at = now + Duration::from_secs(1);
+        }
+        game.moles[3].next_move_at = now;
+
+        game.update_moles(now);
+
+        let due_hole = game.moles[3].hole_index;
+        for (i, hole) in last_board(&game).holes.iter().enumerate() {
+            assert_eq!(hole.mole_up, i == due_hole, "hole {i}");
+        }
+    }
+
+    #[test]
+    fn no_update_is_queued_while_no_mole_is_due() {
+        let mut game = new_game();
+        game.panel_update_buffer.clear();
+        let now = Instant::now();
+        for mole in &mut game.moles {
+            mole.next_move_at = now + Duration::from_millis(1);
+        }
+
+        game.update_moles(now);
+
+        assert!(game.panel_update_buffer.is_empty());
+    }
+
+    #[test]
+    fn brackets_queue_the_resized_board() {
+        for (key, num_holes) in [('[', 7), (']', 9)] {
+            let mut game = new_game();
+
+            press(&mut game, key);
+
+            assert_eq!(last_board(&game).holes.len(), num_holes);
+        }
     }
 }

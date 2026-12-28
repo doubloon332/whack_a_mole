@@ -1,7 +1,5 @@
 // Message formats for cross-task communication
 
-use crate::mole::Mole;
-
 #[derive(Debug)]
 // message to be passed between Game & Renderer
 pub enum RenderMessage {
@@ -25,8 +23,15 @@ pub enum PanelContent {
 #[derive(Debug, Clone)]
 // game board updates from Game -> Renderer
 pub struct BoardSnapshot {
-    pub moles: Vec<Mole>,
-    pub num_moles: u32,
+    pub holes: Vec<HoleSnapshot>,
+}
+
+#[derive(Debug, Clone)]
+// a hole's position on the board & whether a mole is currently up in it
+pub struct HoleSnapshot {
+    pub pos_x: u16,
+    pub pos_y: u16,
+    pub mole_up: bool,
 }
 
 #[derive(Debug)]

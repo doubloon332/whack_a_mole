@@ -3,13 +3,13 @@
 
 #[derive(Debug)]
 pub struct Hole {
-    pub pos_x: i64,
-    pub pos_y: i64,
+    pub pos_x: u16,
+    pub pos_y: u16,
     pub occupied: bool,
 }
 
 impl Hole {
-    pub fn new(x: i64, y: i64) -> Self {
+    pub fn new(x: u16, y: u16) -> Self {
         Self {
             pos_x: x,
             pos_y: y,

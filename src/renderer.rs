@@ -52,10 +52,7 @@ impl Default for Screen {
                 Panel {
                     panel_kind: PanelKind::Game,
                     title: String::from("Garden"),
-                    content: PanelContent::Board(BoardSnapshot {
-                        moles: vec![],
-                        num_moles: 0,
-                    }),
+                    content: PanelContent::Board(BoardSnapshot { holes: vec![] }),
                     border_color: Color::Green,
                 },
                 Panel {
@@ -169,7 +166,7 @@ impl Renderer {
                             if let PanelContent::Board(board) = &mut panel.content {
                                 match game_op {
                                     GamePanelOp::Replace(snap) => *board = snap,
-                                    GamePanelOp::Clear => board.moles.clear(),
+                                    GamePanelOp::Clear => board.holes.clear(),
                                 }
                             }
                         }
@@ -269,11 +266,12 @@ fn render(frame: &mut Frame, screen: &Screen) {
                     .border_style(Style::default().fg(panel.border_color))
                     .title(panel.title.as_str())
                     .border_type(BorderType::Rounded);
+                let board_area = border.inner(area);
                 frame.render_widget(border, area);
 
                 // draw the game board using GameDisplay
                 let game_display = GameDisplay::new();
-                game_display.render(frame, area, &snapshot);
+                game_display.render(frame, board_area, snapshot);
             }
         }
     }
@@ -282,7 +280,18 @@ fn render(frame: &mut Frame, screen: &Screen) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::message_format::HoleSnapshot;
     use ratatui::{Terminal, backend::TestBackend};
+
+    fn draw_lines(screen: &Screen) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| render(frame, screen)).unwrap();
+        // the backend wraps each line in quotes
+        let text = terminal.backend().to_string();
+        text.lines()
+            .map(|l| l.trim_matches('"').to_string())
+            .collect()
+    }
 
     #[test]
     fn controls_banner_is_on_the_bottom_line_below_the_panels() {
@@ -300,5 +309,29 @@ mod tests {
         assert!(lines[0].contains("Garden") && lines[0].contains("Journal"));
         assert!(lines[14].contains("Debug"));
         assert!(lines[19].contains('╰'));
+    }
+
+    #[test]
+    fn board_is_drawn_inside_the_garden_border() {
+        let mut screen = Screen::new();
+        let hole = HoleSnapshot {
+            pos_x: 0,
+            pos_y: 0,
+            mole_up: true,
+        };
+        let empty = draw_lines(&screen);
+
+        screen.panel_mut(PanelKind::Game).unwrap().content =
+            PanelContent::Board(BoardSnapshot { holes: vec![hole] });
+        let drawn = draw_lines(&screen);
+
+        // the Garden panel is 48x16 on an 80x24 terminal
+        assert_ne!(empty, drawn);
+        for (y, (before, after)) in empty.iter().zip(&drawn).enumerate() {
+            for (x, (b, a)) in before.chars().zip(after.chars()).enumerate() {
+                let inside_border = (1..47).contains(&x) && (1..15).contains(&y);
+                assert!(inside_border || a == b, "drew outside the panel at {x}/{y}");
+            }
+        }
     }
 }
