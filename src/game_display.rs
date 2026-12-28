@@ -1,189 +1,199 @@
-// GameDisplay - Owned by Renderer; takes a BoardSnapshot and returns
+// GameDisplay - Owned by Renderer; takes a BoardSnapshot and draws it as text art
 
 use crate::message_format::{BoardSnapshot, HoleSnapshot};
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Rect};
-use ratatui::style::{Color, Style};
-use ratatui::symbols::Marker;
-use ratatui::text::Span;
-use ratatui::widgets::canvas::{Canvas, Circle, Line};
-
-const VIEWPORT_MIN_X: f64 = -50.0;
-const VIEWPORT_MAX_X: f64 = 50.0;
-const VIEWPORT_MIN_Y: f64 = -50.0;
-const VIEWPORT_MAX_Y: f64 = 50.0;
+use ratatui::layout::Rect;
+use ratatui::style::Color;
+use ratatui::text::Text;
 
 // Indexed 256 color for Ratatui (for cross-term compatability; not all support RGB)
-const HOLE_COLOR: Color = Color::Indexed(130); // brown
-const MOLE_COLOR: Color = Color::Indexed(180); // tan
+const HOLE_COLOR: Color = Color::Indexed(173); // light brown
+const MOLE_COLOR: Color = Color::Yellow;
 
-// slightly smaller than the viewport, to leave a gap between neighbors
-const HOLE_RADIUS: f64 = 45.0;
+// a hole with & without its mole up; both drawings must be the same size
+struct HoleArt {
+    empty: &'static str,
+    mole_up: &'static str,
+}
 
-const MOLE_FACE: &str = "o.o";
-const FACE_WIDTH: u16 = MOLE_FACE.len() as u16;
+// largest first - the board uses the first one that fits
+const HOLE_ART: [HoleArt; 4] = [
+    HoleArt {
+        empty: "\n(_______)",
+        mole_up: " /‾‾‾‾‾\\ \n( o ^ o )",
+    },
+    HoleArt {
+        empty: "(_______)",
+        mole_up: "( o ^ o )",
+    },
+    HoleArt {
+        empty: "(___)",
+        mole_up: "(o^o)",
+    },
+    HoleArt {
+        empty: "(_)",
+        mole_up: "(M)",
+    },
+];
+
+// used when nothing else fits
+const TINY_HOLE_ART: HoleArt = HoleArt {
+    empty: "○",
+    mole_up: "●",
+};
+
+impl HoleArt {
+    // pick the largest art that fits the space each hole has, with a gap between neighbors
+    fn for_space(width: u16, height: u16) -> &'static Self {
+        HOLE_ART
+            .iter()
+            .find(|art| {
+                let (art_width, art_height) = art.size();
+                art_width < width && art_height <= height
+            })
+            .unwrap_or(&TINY_HOLE_ART)
+    }
+
+    fn size(&self) -> (u16, u16) {
+        let text = Text::raw(self.empty);
+        (text.width() as u16, text.height() as u16)
+    }
+}
 
 #[derive(Debug)]
-pub struct GameDisplay {
-    view_min_x: f64,
-    view_max_x: f64,
-    view_min_y: f64,
-    view_max_y: f64,
-}
+pub struct GameDisplay;
 
 impl GameDisplay {
     pub fn new() -> Self {
-        GameDisplay {
-            view_min_x: VIEWPORT_MIN_X,
-            view_max_x: VIEWPORT_MAX_X,
-            view_min_y: VIEWPORT_MIN_Y,
-            view_max_y: VIEWPORT_MAX_Y,
-        }
+        Self
     }
 
     // given a render frame and an area within it, draw the contents of the game snapshot
     pub fn render(&self, frame: &mut Frame, area: Rect, snapshot: &BoardSnapshot) {
         let (columns, rows) = board_size(snapshot);
+        let art = HoleArt::for_space(area.width / columns, area.height / rows);
+
         for hole in &snapshot.holes {
-            let hole_area = hole_area(area, columns, rows, hole);
-            // one line per row of braille dots fills in the mole
-            let mole_lines = if hole.mole_up {
-                hole_area.height * 4
+            let drawing = if hole.mole_up {
+                Text::styled(art.mole_up, MOLE_COLOR)
             } else {
-                0
+                Text::styled(art.empty, HOLE_COLOR)
             };
-
-            // each hole gets its own canvas, stretched to fill the hole's area
-            let canvas = Canvas::default()
-                .x_bounds([self.view_min_x, self.view_max_x])
-                .y_bounds([self.view_min_y, self.view_max_y])
-                .marker(Marker::Braille)
-                .paint(|ctx| {
-                    ctx.draw(&Circle::new(0.0, 0.0, HOLE_RADIUS, HOLE_COLOR));
-                    for i in 0..mole_lines {
-                        let y =
-                            HOLE_RADIUS * (2.0 * f64::from(i) / f64::from(mole_lines - 1) - 1.0);
-                        let half_width = (HOLE_RADIUS.powi(2) - y.powi(2)).sqrt();
-                        ctx.draw(&Line::new(-half_width, y, half_width, y, MOLE_COLOR));
-                    }
-                });
-            frame.render_widget(canvas, hole_area);
-
-            if hole.mole_up {
-                let face_area =
-                    hole_area.centered(Constraint::Length(FACE_WIDTH), Constraint::Length(1));
-                let face = Span::styled(MOLE_FACE, Style::new().fg(Color::Black).bg(MOLE_COLOR));
-                frame.render_widget(face, face_area);
-            }
+            frame.render_widget(drawing, hole_area(area, columns, rows, hole, art));
         }
     }
 }
 
-// how many columns & rows of holes the board has
+// how many columns & rows of holes the board has, counting an empty board as 1x1
 fn board_size(snapshot: &BoardSnapshot) -> (u16, u16) {
     let holes = &snapshot.holes;
-    let columns = holes.iter().map(|h| h.pos_x + 1).max().unwrap_or(0);
-    let rows = holes.iter().map(|h| h.pos_y + 1).max().unwrap_or(0);
+    let columns = holes.iter().map(|h| h.pos_x + 1).max().unwrap_or(1);
+    let rows = holes.iter().map(|h| h.pos_y + 1).max().unwrap_or(1);
     (columns, rows)
 }
 
-// the part of the board a hole is drawn in; odd rows are shifted by half a hole
-fn hole_area(board: Rect, columns: u16, rows: u16, hole: &HoleSnapshot) -> Rect {
-    let half_columns = 2 * hole.pos_x + hole.pos_y % 2;
-    Rect {
-        x: board.x + board.width * half_columns / (2 * columns),
-        y: board.y + board.height * hole.pos_y / rows,
-        width: board.width / columns,
-        height: board.height / rows,
-    }
+// where to draw a hole: centered in its share of the board, with any extra height above it
+fn hole_area(board: Rect, columns: u16, rows: u16, hole: &HoleSnapshot, art: &HoleArt) -> Rect {
+    let (width, height) = art.size();
+    // measured in half holes, so that odd rows can be shifted by half a hole
+    let half_columns = 2 * hole.pos_x + 1 + hole.pos_y % 2;
+    let half_rows = 2 * hole.pos_y + 1;
+    let center_x = board.x + board.width * half_columns / (2 * columns);
+    let center_y = board.y + board.height * half_rows / (2 * rows);
+
+    Rect::new(center_x - width / 2, center_y + 1 - height, width, height).intersection(board)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::game::{MAX_HOLES, MIN_HOLES, init_holes};
-    use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
+    use ratatui::{Terminal, backend::TestBackend};
 
     // inside of the Garden panel's border on an 80x24 terminal
-    const GARDEN: Rect = Rect::new(1, 1, 46, 14);
+    const GARDEN: Rect = Rect::new(0, 0, 46, 14);
 
-    fn board(num_holes: u64, mole_up: bool) -> BoardSnapshot {
+    fn board(num_holes: u64, mole_up: impl Fn(usize) -> bool) -> BoardSnapshot {
         let holes = init_holes(num_holes)
             .iter()
-            .map(|h| HoleSnapshot {
+            .enumerate()
+            .map(|(i, h)| HoleSnapshot {
                 pos_x: h.pos_x,
                 pos_y: h.pos_y,
-                mole_up,
+                mole_up: mole_up(i),
             })
             .collect();
         BoardSnapshot { holes }
     }
 
-    fn draw(snapshot: &BoardSnapshot) -> Buffer {
-        let mut terminal = Terminal::new(TestBackend::new(48, 16)).unwrap();
+    // draw a board filling a panel, returning one string per line
+    fn draw(panel: Rect, snapshot: &BoardSnapshot) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(panel.width, panel.height)).unwrap();
         terminal
-            .draw(|frame| GameDisplay::new().render(frame, GARDEN, snapshot))
+            .draw(|frame| GameDisplay::new().render(frame, panel, snapshot))
             .unwrap();
-        terminal.backend().buffer().clone()
+        let text = terminal.backend().to_string();
+        text.lines()
+            .map(|line| line.trim_matches('"').trim_end().to_string())
+            .collect()
+    }
+
+    fn count(lines: &[String], symbols: &[char]) -> u64 {
+        let all_chars = lines.iter().flat_map(|line| line.chars());
+        all_chars.filter(|c| symbols.contains(c)).count() as u64
     }
 
     #[test]
-    fn default_board_is_staggered() {
-        let areas: Vec<Rect> = board(8, false)
-            .holes
-            .iter()
-            .map(|h| hole_area(GARDEN, 3, 3, h))
-            .collect();
+    fn default_board_is_staggered_with_moles_popping_out_of_holes() {
+        let lines = draw(GARDEN, &board(8, |i| i == 0 || i == 3));
 
-        let origins: Vec<_> = areas.iter().map(|a| (a.x, a.y)).collect();
         assert_eq!(
-            origins,
+            lines,
             [
-                (1, 1),
-                (16, 1),
-                (31, 1),
-                (8, 5),
-                (24, 5),
-                (1, 10),
-                (16, 10),
-                (31, 10),
+                "",
+                r"    /‾‾‾‾‾\",
+                "   ( o ^ o )       (_______)      (_______)",
+                "",
+                "",
+                "",
+                r"            /‾‾‾‾‾\",
+                "           ( o ^ o )      (_______)",
+                "",
+                "",
+                "",
+                "   (_______)       (_______)      (_______)",
+                "",
+                "",
             ]
         );
-        assert!(areas.iter().all(|a| (a.width, a.height) == (15, 4)));
     }
 
     #[test]
-    fn every_hole_is_drawn_in_its_own_space_at_every_supported_count() {
+    fn every_hole_is_drawn_whole_at_every_supported_count() {
         for num_holes in MIN_HOLES..=MAX_HOLES {
-            let snapshot = board(num_holes, false);
-            let (columns, rows) = board_size(&snapshot);
-            let buffer = draw(&snapshot);
-            let areas: Vec<Rect> = snapshot
-                .holes
-                .iter()
-                .map(|h| hole_area(GARDEN, columns, rows, h))
-                .collect();
+            let empty = draw(GARDEN, &board(num_holes, |_| false));
+            assert_eq!(count(&empty, &[')', '○']), num_holes);
+            assert_eq!(count(&empty, &['^', 'M', '●']), 0);
 
-            for (i, area) in areas.iter().enumerate() {
-                assert_eq!(GARDEN.intersection(*area), *area, "{num_holes} holes");
-                assert!(areas[..i].iter().all(|other| !area.intersects(*other)));
-                assert!(area.positions().any(|p| buffer[p].symbol() != " "));
-            }
+            let raised = draw(GARDEN, &board(num_holes, |_| true));
+            assert_eq!(count(&raised, &['^', 'M', '●']), num_holes);
         }
     }
 
     #[test]
-    fn every_raised_mole_shows_its_face_at_every_supported_count() {
-        for num_holes in MIN_HOLES..=MAX_HOLES {
-            let count_faces = |mole_up| {
-                let buffer = draw(&board(num_holes, mole_up));
-                let text: String = buffer.content().iter().map(|c| c.symbol()).collect();
-                text.matches(MOLE_FACE).count() as u64
-            };
+    fn holes_are_still_drawn_when_rows_outnumber_lines() {
+        for (width, height) in [(34, 11), (22, 6), (10, 2), (1, 1)] {
+            let lines = draw(Rect::new(0, 0, width, height), &board(128, |_| false));
 
-            assert_eq!(count_faces(false), 0);
-            assert_eq!(count_faces(true), num_holes);
+            assert!(count(&lines, &[')', '○']) > 0, "{width}x{height} is blank");
         }
+    }
+
+    #[test]
+    fn board_without_holes_is_blank() {
+        let lines = draw(GARDEN, &board(0, |_| false));
+
+        assert!(lines.iter().all(|line| line.is_empty()));
     }
 }
