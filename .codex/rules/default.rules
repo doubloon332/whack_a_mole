@@ -29,3 +29,9 @@ prefix_rule(
 prefix_rule(
     pattern = ["/Applications/Orca.app/Contents/Resources/bin/orca", "skills", "get"],
 )
+
+# Codex only: lets a worker report back to its coordinator
+prefix_rule(
+    pattern = ["/Applications/Orca.app/Contents/Resources/bin/orca", "orchestration", "send"],
+    not_match = ["/Applications/Orca.app/Contents/Resources/bin/orca orchestration worker-start"],
+)
