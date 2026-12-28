@@ -1,63 +1,139 @@
 // GameDisplay - Owned by Renderer; takes a BoardSnapshot and draws it as text art
 
-use crate::message_format::{BoardSnapshot, HoleSnapshot};
+use crate::message_format::BoardSnapshot;
+use ratatui::{Frame, buffer::Buffer, layout::Rect, style::Color};
 
-use ratatui::Frame;
-use ratatui::layout::Rect;
-use ratatui::style::Color;
-use ratatui::text::Text;
+const GRASS: Color = Color::Indexed(82);
+const DIRT: Color = Color::Indexed(173);
+const FUR: Color = Color::Indexed(221);
+const FACE: Color = Color::Indexed(213);
 
-// Indexed 256 color for Ratatui (for cross-term compatability; not all support RGB)
-const HOLE_COLOR: Color = Color::Indexed(173); // light brown
-const MOLE_COLOR: Color = Color::Yellow;
-
-// a hole with & without its mole up; both drawings must be the same size
+// Largest first. Rows are centered, one cell per character.
+// The last mound row is the opening (the widest row). The full mole
+// sets the height above the fixed front rim.
 struct HoleArt {
-    empty: &'static str,
-    mole_up: &'static str,
+    mound: &'static [&'static str],
+    mole: &'static [&'static str],
+    front: &'static str,
 }
 
-// largest first - the board uses the first one that fits
-const HOLE_ART: [HoleArt; 4] = [
+const HOLE_ART: &[HoleArt] = &[
     HoleArt {
-        empty: "\n(_______)",
-        mole_up: " /‾‾‾‾‾\\ \n( o ^ o )",
+        mound: &[
+            r"/‾‾‾‾‾‾‾‾‾‾‾‾‾\",
+            r"/.: . : . : . :.\",
+            r"/.:. . . : . . .:.\",
+            r"/.:.(___________).:.\",
+        ],
+        mole: &[
+            "()‾‾‾‾‾‾‾()",
+            r"/         \",
+            "|  o   o  |",
+            "|    ^    |",
+            r"\   ω   /",
+            r"/       \",
+            "(uuu)   (uuu)",
+        ],
+        front: r"\_: . : . : . : ._/",
     },
     HoleArt {
-        empty: "(_______)",
-        mole_up: "( o ^ o )",
+        mound: &[r"/‾‾‾‾‾‾‾‾‾‾‾\", r"/.: . : . : .:\", r"/.:.(_______).:.\"],
+        mole: &[
+            "()‾‾‾‾‾()",
+            r"/       \",
+            "| o ^ o |",
+            r"\  ω  /",
+            "(uu) (uu)",
+        ],
+        front: r"\_: . : . : ._/",
     },
     HoleArt {
-        empty: "(___)",
-        mole_up: "(o^o)",
+        mound: &[r"/‾‾‾‾‾‾‾‾‾\", r"/.(_______).\"],
+        mole: &["()‾‾‾()", "(o ^ o)", "(uu) (uu)"],
+        front: r"\_:.:.:.:_/",
     },
     HoleArt {
-        empty: "(_)",
-        mole_up: "(M)",
+        mound: &[r"/‾‾‾‾‾‾‾\", r"/.(_____).\"],
+        mole: &["()‾()", "(o^o)", "(u) (u)"],
+        front: r"\_:.:.:_/",
+    },
+    HoleArt {
+        mound: &[r"/.(___).\"],
+        mole: &["()‾()", "(o^o)"],
+        front: r"\_:.:_/",
+    },
+    HoleArt {
+        mound: &["(_______)"],
+        mole: &[r"/‾‾‾‾‾\", " o ^ o "],
+        front: "",
+    },
+    HoleArt {
+        mound: &["(_______)"],
+        mole: &[" o ^ o "],
+        front: "",
+    },
+    HoleArt {
+        mound: &["(___)"],
+        mole: &["o^o"],
+        front: "",
+    },
+    HoleArt {
+        mound: &["(_)"],
+        mole: &["M"],
+        front: "",
     },
 ];
 
-// used when nothing else fits
 const TINY_HOLE_ART: HoleArt = HoleArt {
-    empty: "○",
-    mole_up: "●",
+    mound: &["○"],
+    mole: &["●"],
+    front: "",
 };
 
 impl HoleArt {
-    // pick the largest art that fits the space each hole has, with a gap between neighbors
     fn for_space(width: u16, height: u16) -> &'static Self {
         HOLE_ART
             .iter()
-            .find(|art| {
-                let (art_width, art_height) = art.size();
-                art_width < width && art_height <= height
-            })
+            .find(|art| art.width() <= width && art.height() <= height)
             .unwrap_or(&TINY_HOLE_ART)
     }
 
-    fn size(&self) -> (u16, u16) {
-        let text = Text::raw(self.empty);
-        (text.width() as u16, text.height() as u16)
+    fn width(&self) -> u16 {
+        self.mound.last().unwrap().chars().count() as u16
+    }
+
+    fn height(&self) -> u16 {
+        self.mole.len() as u16 + u16::from(!self.front.is_empty())
+    }
+
+    fn draw(&self, buf: &mut Buffer, x: u16, opening: u16, visible: usize) {
+        let ground = |c| match c {
+            '/' | '\\' | '‾' => GRASS,
+            _ => DIRT,
+        };
+        for (dy, row) in self.mound.iter().rev().enumerate() {
+            draw_row(buf, x, opening - dy as u16, row, ground);
+        }
+        // Anchor the visible prefix at the opening so the ears appear first.
+        for (dy, row) in self.mole.iter().take(visible).rev().enumerate() {
+            draw_row(buf, x, opening - dy as u16, row, |c| match c {
+                'o' | '^' | 'ω' => FACE,
+                _ => FUR,
+            });
+        }
+        if !self.front.is_empty() {
+            draw_row(buf, x, opening + 1, self.front, |c| match c {
+                '_' => GRASS,
+                _ => ground(c),
+            });
+        }
+    }
+}
+
+fn draw_row(buf: &mut Buffer, x: u16, y: u16, row: &str, color: impl Fn(char) -> Color) {
+    let left = x - row.chars().count() as u16 / 2;
+    for (i, c) in row.chars().enumerate() {
+        buf[(left + i as u16, y)].set_char(c).set_fg(color(c));
     }
 }
 
@@ -69,18 +145,37 @@ impl GameDisplay {
         Self
     }
 
-    // given a render frame and an area within it, draw the contents of the game snapshot
     pub fn render(&self, frame: &mut Frame, area: Rect, snapshot: &BoardSnapshot) {
+        let area = area.intersection(frame.area());
+        if area.is_empty() {
+            return;
+        }
         let (columns, rows) = board_size(snapshot);
         let art = HoleArt::for_space(area.width / columns, area.height / rows);
-
+        let buf = frame.buffer_mut();
+        let radius = art.width() / 2;
+        // Work in half cells for the staggered rows, rounding only at the end.
+        let offset = |length: u16, half_cells: u16, count: u16| {
+            (u32::from(length) * u32::from(half_cells) / (2 * u32::from(count))) as u16
+        };
         for hole in &snapshot.holes {
-            let drawing = if hole.mole_up {
-                Text::styled(art.mole_up, MOLE_COLOR)
-            } else {
-                Text::styled(art.empty, HOLE_COLOR)
-            };
-            frame.render_widget(drawing, hole_area(area, columns, rows, hole, art));
+            let center_x =
+                |column| area.x + offset(area.width, 2 * column + 1 + hole.pos_y % 2, columns);
+            let x = center_x(hole.pos_x).min(area.right() - 1 - radius);
+            let y = area.y + offset(area.height, 2 * hole.pos_y + 1, rows);
+            let top = y - art.height() / 2;
+            let opening = top + art.mole.len() as u16 - 1;
+
+            // Join the grass to the previous mound without crossing either rim.
+            if hole.pos_x > 0 && !art.front.is_empty() {
+                let gap = center_x(hole.pos_x - 1) + radius + 1..x - radius;
+                for (i, col) in gap.enumerate() {
+                    let blade = if i % 3 == 1 { 'v' } else { '_' };
+                    buf[(col, opening)].set_char(blade).set_fg(GRASS);
+                }
+            }
+            let visible = if hole.mole_up { art.mole.len() } else { 0 };
+            art.draw(buf, x, opening, visible);
         }
     }
 }
@@ -93,22 +188,11 @@ fn board_size(snapshot: &BoardSnapshot) -> (u16, u16) {
     (columns, rows)
 }
 
-// where to draw a hole: centered in its share of the board, with any extra height above it
-fn hole_area(board: Rect, columns: u16, rows: u16, hole: &HoleSnapshot, art: &HoleArt) -> Rect {
-    let (width, height) = art.size();
-    // measured in half holes, so that odd rows can be shifted by half a hole
-    let half_columns = 2 * hole.pos_x + 1 + hole.pos_y % 2;
-    let half_rows = 2 * hole.pos_y + 1;
-    let center_x = board.x + board.width * half_columns / (2 * columns);
-    let center_y = board.y + board.height * half_rows / (2 * rows);
-
-    Rect::new(center_x - width / 2, center_y + 1 - height, width, height).intersection(board)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::game::{MAX_HOLES, MIN_HOLES, init_holes};
+    use crate::message_format::HoleSnapshot;
     use ratatui::{Terminal, backend::TestBackend};
 
     // inside of the Garden panel's border on an 80x24 terminal
@@ -151,22 +235,69 @@ mod tests {
         assert_eq!(
             lines,
             [
+                "    ()‾‾‾()",
+                r"  /‾(o ^ o)‾\     /‾‾‾‾‾‾‾‾‾\    /‾‾‾‾‾‾‾‾‾\",
+                r" /.(uu) (uu).\_v_/.(_______).\_v/.(_______).\",
+                r"  \_:.:.:.:_/     \_:.:.:.:_/    \_:.:.:.:_/",
                 "",
-                r"    /‾‾‾‾‾\",
-                "   ( o ^ o )       (_______)      (_______)",
+                "            ()‾‾‾()",
+                r"          /‾(o ^ o)‾\    /‾‾‾‾‾‾‾‾‾\",
+                r"         /.(uu) (uu).\_v/.(_______).\",
+                r"          \_:.:.:.:_/    \_:.:.:.:_/",
                 "",
-                "",
-                "",
-                r"            /‾‾‾‾‾\",
-                "           ( o ^ o )      (_______)",
-                "",
-                "",
-                "",
-                "   (_______)       (_______)      (_______)",
-                "",
+                r"  /‾‾‾‾‾‾‾‾‾\     /‾‾‾‾‾‾‾‾‾\    /‾‾‾‾‾‾‾‾‾\",
+                r" /.(_______).\_v_/.(_______).\_v/.(_______).\",
+                r"  \_:.:.:.:_/     \_:.:.:.:_/    \_:.:.:.:_/",
                 "",
             ]
         );
+    }
+
+    #[test]
+    fn large_garden_has_colored_moles_and_continuous_grass() {
+        let mut terminal = Terminal::new(TestBackend::new(70, 25)).unwrap();
+        terminal
+            .draw(|frame| GameDisplay::new().render(frame, frame.area(), &board(8, |_| true)))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        assert_eq!(buf[(11, 3)].fg, FACE);
+        assert_eq!(buf[(6, 6)].fg, FUR);
+        assert_eq!(buf[(2, 6)].fg, DIRT);
+        for x in 21..=25 {
+            assert_eq!(buf[(x, 6)].fg, GRASS);
+        }
+        assert_eq!(
+            buf.content
+                .iter()
+                .filter(|cell| cell.symbol() == "ω")
+                .count(),
+            8
+        );
+    }
+
+    #[test]
+    fn each_size_fits_its_bounds_and_reveals_the_mole_from_the_top() {
+        for art in HOLE_ART.iter().chain([&TINY_HOLE_ART]) {
+            let area = Rect::new(0, 0, art.width(), art.height());
+            let x = area.width / 2;
+            let opening = art.mole.len() as u16 - 1;
+            let mut empty = Buffer::empty(area);
+            art.draw(&mut empty, x, opening, 0);
+            for visible in 1..=art.mole.len() {
+                let mut buf = Buffer::empty(area);
+                art.draw(&mut buf, x, opening, visible);
+                let top = opening + 1 - visible as u16;
+                let row: String = (0..area.width)
+                    .map(|col| buf[(col, top)].symbol())
+                    .collect();
+                assert!(row.contains(art.mole[0]));
+                for y in (0..top).chain(opening + 1..area.height) {
+                    for col in 0..area.width {
+                        assert_eq!(buf[(col, y)], empty[(col, y)]);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
