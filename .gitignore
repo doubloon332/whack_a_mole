@@ -1,4 +1,4 @@
-target/debug/*
-claude_logs/*
-.vscode
-.vscode/*
+/target/
+logs/
+claude_logs/
+.vscode/
