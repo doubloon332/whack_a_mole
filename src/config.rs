@@ -20,7 +20,7 @@ impl Default for GameConfig {
             mole_hp: 100,
             whacker_damage: 50,
             points_per_whack: 100,
-            max_escapes: 10,
+            max_escapes: 50, // a starting guess, not part of the baseline
             mole_timings: MoleTimings::default(),
         }
     }
