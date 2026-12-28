@@ -2,6 +2,8 @@
 
 use ratatui::layout::{Position, Rect};
 
+use std::collections::VecDeque;
+
 // something that happened in the game, sent from Game -> Journal
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GameEvent {
@@ -54,8 +56,38 @@ pub struct PanelUpdate {
 #[derive(Debug)]
 // differing contents for Debug/Status (text) & Game (game board)
 pub enum PanelContent {
-    Text(String),
+    Text(VecDeque<TextEntry>), // oldest first
     Board(BoardSnapshot),
+}
+
+// one piece of writing in a text panel, starting on its own line & wrapped to fit when drawn
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextEntry {
+    pub text: String,
+    pub style: TextStyle,
+}
+
+impl TextEntry {
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            style: TextStyle::Plain,
+        }
+    }
+
+    pub fn thought(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            style: TextStyle::Thought,
+        }
+    }
+}
+
+// what kind of writing an entry is; Renderer decides how each kind looks
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextStyle {
+    Plain,
+    Thought, // the gardener's own thoughts, set apart from what's happening in the game
 }
 
 #[derive(Debug, Clone)]
@@ -81,8 +113,8 @@ pub enum PanelOps {
 // operations to be performed on Status or Debug panel contents
 #[derive(Debug)]
 pub enum TextPanelOp {
-    Append(String),
-    Replace(String),
+    Append(TextEntry),
+    Replace(TextEntry),
     Clear,
 }
 
