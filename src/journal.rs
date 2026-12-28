@@ -76,7 +76,7 @@ impl Journal {
 
     // what to write about an event, which can also start or stop his thoughts
     fn write_up(&mut self, event: &GameEvent, now: Instant) -> Vec<TextEntry> {
-        let mut entries = vec![TextEntry::plain(describe(event))];
+        let mut entries = Vec::from_iter(describe(event).map(TextEntry::plain));
         match event {
             GameEvent::LevelStarted { level } => {
                 self.level = *level;
@@ -114,16 +114,18 @@ impl Journal {
     }
 }
 
-fn describe(event: &GameEvent) -> String {
-    match event {
+// the plain line for an event, or None if it isn't worth writing down
+fn describe(event: &GameEvent) -> Option<String> {
+    let line = match event {
         GameEvent::LevelStarted { level } => format!("Level {level}"),
         GameEvent::MoleHit { name, damage, .. } => format!("{name} hit for {damage} damage!"),
         GameEvent::MoleWhacked { name } => format!("{name} whacked!"),
         GameEvent::MoleEscaped { name } => format!("{name} got away!"),
-        GameEvent::Missed => String::from("Missed!"),
+        GameEvent::Missed => return None, // too many of these, they drown out the rest
         GameEvent::Won => String::from("You win!"),
         GameEvent::Lost => String::from("You lose!"),
-    }
+    };
+    Some(line)
 }
 
 #[cfg(test)]
@@ -151,7 +153,14 @@ mod tests {
     }
 
     #[test]
-    fn every_event_gets_one_plain_line() {
+    fn misses_are_not_written_up() {
+        let entries = new_journal().write_up(&GameEvent::Missed, Instant::now());
+
+        assert_eq!(entries, []);
+    }
+
+    #[test]
+    fn other_events_get_one_plain_line() {
         let name = || String::from("Gerald");
         for (event, expected) in [
             (GameEvent::LevelStarted { level: 3 }, "Level 3"),
@@ -165,7 +174,6 @@ mod tests {
             ),
             (GameEvent::MoleWhacked { name: name() }, "Gerald whacked!"),
             (GameEvent::MoleEscaped { name: name() }, "Gerald got away!"),
-            (GameEvent::Missed, "Missed!"),
             (GameEvent::Won, "You win!"),
         ] {
             let entries = new_journal().write_up(&event, Instant::now());
@@ -259,14 +267,14 @@ mod tests {
     async fn writes_a_line_per_event_until_the_game_ends() {
         let (event_tx, event_rx) = mpsc::channel(2);
         let (render_tx, mut render_rx) = mpsc::channel(2);
-        for event in [GameEvent::LevelStarted { level: 1 }, GameEvent::Missed] {
+        for event in [GameEvent::LevelStarted { level: 1 }, GameEvent::Won] {
             event_tx.send(event).await.unwrap();
         }
         drop(event_tx);
 
         Journal::new(event_rx, render_tx).run().await;
 
-        for expected in ["Level 1", "Missed!"] {
+        for expected in ["Level 1", "You win!"] {
             assert_eq!(next_entry(&mut render_rx).await, TextEntry::plain(expected));
         }
         assert!(render_rx.recv().await.is_none());
