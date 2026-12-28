@@ -6,7 +6,8 @@ use crate::message_format::{
     BoardLayout, BoardSnapshot, GameEvent, GamePanelOp, HoleSnapshot, PanelKind, PanelOps,
     PanelUpdate, RenderMessage,
 };
-use crate::mole::Mole;
+use crate::mole::{Mole, MoleStage};
+use crate::whacker::Whacker;
 
 use crossterm::event::{
     Event, EventStream, KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
@@ -55,6 +56,7 @@ pub struct Game {
     moles: Vec<Mole>,
     mole_names: Vec<String>,
     holes: Vec<Hole>,
+    whacker: Whacker,
     render_tx: mpsc::Sender<RenderMessage>,
     event_tx: mpsc::Sender<GameEvent>,
     layout_rx: watch::Receiver<BoardLayout>, // where Renderer last drew the holes
@@ -83,6 +85,7 @@ impl Game {
             config,
             mole_names: read_mole_names(MOLE_NAME_FILE),
             holes: init_holes(GAME_DEFAULT_NUM_HOLES),
+            whacker: Whacker::default(),
             render_tx: game_tx,
             event_tx,
             layout_rx,
@@ -119,7 +122,7 @@ impl Game {
         while !self.exit {
             tokio::select! {
                 _ = interval.tick() => {
-                    self.update_moles(Instant::now());
+                    self.update_board(Instant::now());
                     self.update_game_display().await?;
                     self.send_events().await;
                 }
@@ -169,25 +172,35 @@ impl Game {
     }
 
     fn handle_mouse_event(&mut self, mouse_event: MouseEvent) {
-        if mouse_event.kind == MouseEventKind::Down(MouseButton::Left) {
-            let position = Position::new(mouse_event.column, mouse_event.row);
-            if let Some(index) = self.mole_at(position) {
-                self.whack(index, Instant::now());
-            }
+        // the whacker is only redrawn on the next tick, however many times the mouse moves before then
+        let position = Position::new(mouse_event.column, mouse_event.row);
+        self.whacker.move_to(position);
+
+        let in_garden = self.layout_rx.borrow().garden.contains(position);
+        if in_garden && mouse_event.kind == MouseEventKind::Down(MouseButton::Left) {
+            let now = Instant::now();
+            let hit = self
+                .mole_at(position)
+                .is_some_and(|index| self.whack(index, now));
+            self.whacker.swing(position, hit, now);
         }
     }
 
-    // bring the whacker down on a mole's hole; a hit counts as soon as the mole starts to rise, which
-    // is a little before its first line is drawn
-    fn whack(&mut self, index: usize, now: Instant) {
+    // bring the whacker down on a mole's hole, returning whether it hit; a hit counts as soon as the
+    // mole starts to rise, which is a little before its first line is drawn
+    fn whack(&mut self, index: usize, now: Instant) -> bool {
         let mole = &mut self.moles[index];
+        if mole.stage == MoleStage::Whacked {
+            return false; // it's had enough
+        }
         if mole.height == 0.0 {
             self.event_buffer.push(GameEvent::Missed);
-            return;
+            return false;
         }
 
         let damage = self.config.whacker_damage;
         mole.hp = mole.hp.saturating_sub(damage);
+        mole.last_hit_at = Some(now);
         self.event_buffer.push(GameEvent::MoleHit {
             name: mole.name.clone(),
             damage,
@@ -202,6 +215,7 @@ impl Game {
             self.moles[index].replace_whacked(&self.config, name, now);
             self.queue_board_update();
         }
+        true
     }
 
     // index of the mole whose hole is at a screen position, whether or not the mole is showing
@@ -268,16 +282,18 @@ impl Game {
         self.escapes = 0;
         self.moles = init_moles(self.num_moles, &self.config);
         self.holes = init_holes(self.num_holes);
+        self.whacker.stop_swing();
         self.name_and_assign_moles();
         self.queue_board_update();
     }
 
-    // raise or lower every mole that's moving, telling the Renderer if anything changed
-    fn update_moles(&mut self, now: Instant) {
-        let mut board_changed = false;
+    // move the whacker & every mole on to the present, telling the Renderer if anything changed
+    fn update_board(&mut self, now: Instant) {
+        let garden = self.layout_rx.borrow().garden;
+        let mut board_changed = self.whacker.update(now, garden);
         for mole in &mut self.moles {
             let update = mole.update(now);
-            board_changed |= update.height_changed || update.escapes > 0;
+            board_changed |= update.looks_changed || update.escapes > 0;
             self.escapes = self.escapes.saturating_add(update.escapes);
             for _ in 0..update.escapes {
                 self.event_buffer.push(GameEvent::MoleEscaped {
@@ -298,11 +314,13 @@ impl Game {
             .map(|hole| HoleSnapshot {
                 pos_x: hole.pos_x,
                 pos_y: hole.pos_y,
-                mole_height: 0.0,
+                ..HoleSnapshot::default()
             })
             .collect();
         for mole in &self.moles {
-            holes[mole.hole_index].mole_height = mole.height;
+            let hole = &mut holes[mole.hole_index];
+            hole.mole_height = mole.height;
+            hole.mole_look = mole.look;
         }
 
         self.panel_update_buffer
@@ -313,6 +331,8 @@ impl Game {
                     score: self.score,
                     escapes: self.escapes,
                     max_escapes: self.config.max_escapes,
+                    points_per_whack: self.config.points_per_whack,
+                    whacker: self.whacker.snapshot,
                 })),
             }));
     }
@@ -433,7 +453,8 @@ fn read_mole_names(filename: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mole::MoleStage;
+    use crate::animation::{SWING_FALL, WHACKED_FRAME, WHACKED_FRAMES, WINCE};
+    use crate::message_format::{Impact, MoleLook};
     use ratatui::layout::Rect;
     use std::collections::HashSet;
 
@@ -459,6 +480,7 @@ mod tests {
         game.moles[0].hole_index = 0;
         game.moles[0].name = "Pip".into();
         game.layout_rx = watch::channel(BoardLayout {
+            garden: Rect::new(1, 1, 20, 10),
             holes: vec![Rect::new(1, 1, 5, 3)],
         })
         .1;
@@ -466,13 +488,142 @@ mod tests {
         game
     }
 
-    fn click(game: &mut Game, column: u16) {
+    fn mouse(game: &mut Game, kind: MouseEventKind, column: u16, row: u16) {
         game.handle_event(Event::Mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
+            kind,
             column,
-            row: 2,
+            row,
             modifiers: crossterm::event::KeyModifiers::NONE,
         }));
+    }
+
+    fn click(game: &mut Game, column: u16) {
+        mouse(game, MouseEventKind::Down(MouseButton::Left), column, 2);
+    }
+
+    // a game whose only mole has just finished rising
+    fn raised_game() -> Game {
+        let mut game = target_game();
+        game.moles[0].stage_ends_at = Instant::now() - game.moles[0].timings.rise;
+        game.update_board(Instant::now());
+        assert_eq!(game.moles[0].stage, MoleStage::Up);
+        game.panel_update_buffer.clear();
+        game
+    }
+
+    #[test]
+    fn moving_the_mouse_in_any_way_moves_the_whacker_once_per_tick() {
+        for kind in [
+            MouseEventKind::Moved,
+            MouseEventKind::Drag(MouseButton::Left),
+            MouseEventKind::Drag(MouseButton::Right),
+        ] {
+            let mut game = raised_game();
+            for column in 2..12 {
+                mouse(&mut game, kind, column, 4);
+            }
+            assert!(game.panel_update_buffer.is_empty(), "waits for the tick");
+
+            game.update_board(Instant::now());
+            game.update_board(Instant::now());
+
+            assert_eq!(game.panel_update_buffer.len(), 1);
+            let whacker = last_board(&game).whacker.unwrap();
+            assert_eq!(whacker.mouse, Position::new(11, 4));
+            assert!(game.event_buffer.is_empty());
+        }
+    }
+
+    #[test]
+    fn moving_outside_the_garden_hides_the_whacker_and_queues_nothing_more() {
+        let mut game = raised_game();
+        mouse(&mut game, MouseEventKind::Moved, 4, 4);
+        game.update_board(Instant::now());
+        mouse(&mut game, MouseEventKind::Moved, 40, 4);
+        game.update_board(Instant::now());
+        assert_eq!(last_board(&game).whacker, None);
+
+        game.panel_update_buffer.clear();
+        mouse(&mut game, MouseEventKind::Moved, 41, 4);
+        click(&mut game, 42);
+        game.update_board(Instant::now());
+
+        assert!(game.panel_update_buffer.is_empty());
+    }
+
+    // what the last click threw up when the whacker landed
+    fn landing(game: &mut Game) -> Impact {
+        game.update_board(Instant::now() + SWING_FALL);
+        last_board(game).whacker.unwrap().impact.unwrap()
+    }
+
+    #[test]
+    fn every_click_in_the_garden_swings_whether_it_hits_or_misses() {
+        let mut game = raised_game();
+        click(&mut game, 2);
+        assert!(landing(&mut game).hit);
+
+        // bare ground isn't a miss by the rules, but the whacker still comes down on it
+        game.event_buffer.clear();
+        click(&mut game, 10);
+        assert!(!landing(&mut game).hit);
+        assert!(game.event_buffer.is_empty());
+
+        let mut game = target_game();
+        click(&mut game, 2);
+        assert!(!landing(&mut game).hit, "nobody's home");
+        assert_eq!(game.event_buffer, [GameEvent::Missed]);
+    }
+
+    #[test]
+    fn a_surviving_mole_winces_and_keeps_its_schedule() {
+        let mut game = raised_game();
+        let due = game.moles[0].stage_ends_at;
+
+        click(&mut game, 2);
+        game.update_board(Instant::now());
+        assert_eq!(last_board(&game).holes[0].mole_look, MoleLook::Wincing);
+        game.update_board(Instant::now() + WINCE);
+
+        assert_eq!(last_board(&game).holes[0].mole_look, MoleLook::Injured);
+        assert_eq!(game.moles[0].stage_ends_at, due);
+    }
+
+    #[test]
+    fn quick_clicks_all_count_until_the_mole_is_whacked_and_then_only_swing() {
+        let mut game = raised_game();
+        for _ in 0..5 {
+            click(&mut game, 2);
+        }
+
+        let hits = |event: &&GameEvent| matches!(event, GameEvent::MoleHit { .. });
+        assert_eq!(game.event_buffer.iter().filter(hits).count(), 2);
+        assert_eq!(game.event_buffer.len(), 3, "{:?}", game.event_buffer);
+        assert_eq!(game.score, game.config.points_per_whack);
+        assert!(!landing(&mut game).hit, "the last click hit nothing");
+    }
+
+    #[test]
+    fn brackets_restart_cleanly_in_the_middle_of_a_swing_and_a_reaction() {
+        for key in ['[', ']'] {
+            let mut game = raised_game();
+            click(&mut game, 2);
+            click(&mut game, 2);
+            game.update_board(Instant::now() + SWING_FALL);
+
+            press(&mut game, key);
+            game.update_board(Instant::now());
+
+            let board = last_board(&game);
+            assert!(
+                board
+                    .holes
+                    .iter()
+                    .all(|hole| (hole.mole_height, hole.mole_look) == (0.0, MoleLook::Unhurt))
+            );
+            let whacker = board.whacker.unwrap();
+            assert_eq!((whacker.lift, whacker.impact), (1.0, None));
+        }
     }
 
     #[test]
@@ -482,7 +633,7 @@ mod tests {
         let mut hp = game.config.mole_hp;
         for stage in [MoleStage::Rising, MoleStage::Up, MoleStage::Sinking] {
             let due = game.moles[0].stage_ends_at;
-            game.update_moles(due + Duration::from_millis(1));
+            game.update_board(due + Duration::from_millis(1));
             assert_eq!(game.moles[0].stage, stage);
             for _ in 0..2 {
                 click(&mut game, 2);
@@ -510,14 +661,14 @@ mod tests {
     }
 
     #[test]
-    fn lethal_hit_hides_the_mole_until_a_fresh_one_rises() {
+    fn whacked_mole_reacts_then_a_fresh_one_waits_underground_and_rises() {
         let mut game = target_game();
         game.moles[0].hp = 1;
         game.config.whacker_damage = 7;
         game.config.points_per_whack = 37;
         game.mole_names = vec!["Dot".into()];
         game.moles[0].stage_ends_at = Instant::now() - Duration::from_millis(10);
-        game.update_moles(Instant::now());
+        game.update_board(Instant::now());
         let before = Instant::now();
         click(&mut game, 2);
         let after = Instant::now();
@@ -531,16 +682,26 @@ mod tests {
                     hp_left: 0
                 },
                 GameEvent::MoleWhacked { name: "Pip".into() },
-                GameEvent::Missed,
             ]
         );
-        assert_eq!(last_board(&game).holes[0].mole_height, 0.0);
+        let hole = &last_board(&game).holes[0];
+        assert_eq!(hole.mole_look, MoleLook::Whacked { frame: 0 });
+        assert_eq!(hole.mole_height, 1.0);
         assert_eq!(last_board(&game).score, 37);
         assert_eq!(last_board(&game).escapes, 0);
+
+        // the time underground only starts once the reaction is over
+        let reaction = WHACKED_FRAME * WHACKED_FRAMES;
+        let (before, after) = (before + reaction, after + reaction);
+        game.update_board(after);
+        assert_eq!(last_board(&game).holes[0].mole_height, 0.0);
+        assert_eq!(last_board(&game).holes[0].mole_look, MoleLook::Unhurt);
+        click(&mut game, 2);
+        assert_eq!(game.event_buffer.last(), Some(&GameEvent::Missed));
         let due = game.moles[0].stage_ends_at;
         assert!(due >= before + *game.config.mole_timings.down.start());
         assert!(due <= after + *game.config.mole_timings.down.end());
-        game.update_moles(due + Duration::from_millis(1));
+        game.update_board(due + Duration::from_millis(1));
         let mole = &game.moles[0];
         assert_eq!(mole.name, "Dot");
         assert_eq!(mole.hp, game.config.mole_hp);
@@ -560,12 +721,12 @@ mod tests {
         mole.timings.up = step..=step;
         mole.timings.sink = step;
         let up = mole.stage_ends_at + step;
-        game.update_moles(up);
+        game.update_board(up);
         click(&mut game, 2);
         game.event_buffer.clear();
         game.panel_update_buffer.clear();
-        game.update_moles(up + step * 8);
-        game.update_moles(up + step * 8);
+        game.update_board(up + step * 8);
+        game.update_board(up + step * 8);
         assert_eq!(last_board(&game).escapes, 2);
         assert_eq!(last_board(&game).max_escapes, 1);
         assert_eq!(
@@ -736,9 +897,9 @@ mod tests {
         }
         game.moles[3].stage_ends_at = now;
 
-        game.update_moles(now);
+        game.update_board(now);
         let halfway = now + (game.moles[3].stage_ends_at - now) / 2;
-        game.update_moles(halfway);
+        game.update_board(halfway);
 
         let rising_hole = game.moles[3].hole_index;
         for (i, hole) in last_board(&game).holes.iter().enumerate() {
@@ -756,7 +917,7 @@ mod tests {
             mole.stage_ends_at = now + Duration::from_millis(1);
         }
 
-        game.update_moles(now);
+        game.update_board(now);
 
         assert!(game.panel_update_buffer.is_empty());
     }
@@ -777,7 +938,10 @@ mod tests {
     fn finds_the_mole_whose_hole_is_at_a_screen_position() {
         let mut game = new_game();
         let holes = (0..8).map(|i| Rect::new(i * 10, 0, 5, 3)).collect();
-        let (_layout_tx, layout_rx) = watch::channel(BoardLayout { holes });
+        let (_layout_tx, layout_rx) = watch::channel(BoardLayout {
+            holes,
+            ..BoardLayout::default()
+        });
         game.layout_rx = layout_rx;
 
         let mole = game.mole_at((32, 1).into()).unwrap();
@@ -790,7 +954,10 @@ mod tests {
     fn a_position_in_a_hole_that_was_just_removed_finds_no_mole() {
         let mut game = new_game();
         let holes = (0..8).map(|i| Rect::new(i * 10, 0, 5, 3)).collect();
-        let (_layout_tx, layout_rx) = watch::channel(BoardLayout { holes });
+        let (_layout_tx, layout_rx) = watch::channel(BoardLayout {
+            holes,
+            ..BoardLayout::default()
+        });
         game.layout_rx = layout_rx;
 
         press(&mut game, '[');

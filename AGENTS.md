@@ -13,13 +13,17 @@ between tasks with locks.
 | Game | Renderer | `RenderMessage`: what to show | bounded mpsc |
 | Game | Journal | `GameEvent`: what happened | bounded mpsc |
 | Journal | Renderer | `RenderMessage`: text for the Journal panel | clone of Game's sender |
-| Renderer | Game | `BoardLayout`: where the holes were drawn | watch (only the latest matters) |
+| Renderer | Game | `BoardLayout`: where the Garden and its holes were drawn | watch (only the latest matters) |
 | TracingLayer | Renderer | `RenderMessage`: text for the Debug panel | unbounded mpsc |
 | Game | Renderer | shutdown | watch |
 
 - `game.rs`: rules, input and the 16ms game clock. Messages are buffered and sent on each tick.
 - `mole.rs`: one mole's stages and timing. The Game passes in the time; moles never read the clock
   after they're created.
+- `whacker.rs`: where the whacker is and how far through a swing. It's only for show; the Game
+  decides hits at the click.
+- `whacker_display.rs`: draws the whacker (Bob's spade), the aiming mark, and sparks or dust.
+- `animation.rs`: every timing and color for the whacker and the moles' reactions.
 - `journal.rs`: turns game events into Journal text. `PanelKind::Status` is the Journal panel.
 - `thoughts.rs`: what's on Bob the gardener's mind, how far gone he is, and the settings for both.
 - `renderer.rs`: panels and the terminal. Draws only when there's something new.
