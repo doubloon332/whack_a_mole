@@ -68,18 +68,19 @@ pub struct TextEntry {
 }
 
 impl TextEntry {
-    pub fn plain(text: impl Into<String>) -> Self {
+    pub fn new(style: TextStyle, text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
-            style: TextStyle::Plain,
+            style,
         }
     }
 
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self::new(TextStyle::Plain, text)
+    }
+
     pub fn thought(text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            style: TextStyle::Thought,
-        }
+        Self::new(TextStyle::Thought, text)
     }
 }
 
@@ -87,6 +88,11 @@ impl TextEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextStyle {
     Plain,
+    Level,
+    Hit,
+    Whacked,
+    Won,
+    Lost,
     Thought, // the gardener's own thoughts, set apart from what's happening in the game
 }
 

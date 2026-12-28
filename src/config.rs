@@ -12,6 +12,8 @@ pub struct GameConfig {
     pub mole_timings: MoleTimings,
 }
 
+// The baseline for working out the other levels & difficulties: play testing put these settings, with
+// 8 holes & the default MoleTimings, at the middle of a medium game.
 impl Default for GameConfig {
     fn default() -> Self {
         Self {

@@ -2,7 +2,7 @@
 // with his own thoughts in between
 
 use crate::message_format::{
-    GameEvent, PanelKind, PanelOps, PanelUpdate, RenderMessage, TextEntry, TextPanelOp,
+    GameEvent, PanelKind, PanelOps, PanelUpdate, RenderMessage, TextEntry, TextPanelOp, TextStyle,
 };
 use crate::thoughts::{Thoughts, decline, thought_gap};
 
@@ -76,7 +76,7 @@ impl Journal {
 
     // what to write about an event, which can also start or stop his thoughts
     fn write_up(&mut self, event: &GameEvent, now: Instant) -> Vec<TextEntry> {
-        let mut entries = Vec::from_iter(describe(event).map(TextEntry::plain));
+        let mut entries = Vec::from_iter(describe(event));
         match event {
             GameEvent::LevelStarted { level } => {
                 self.level = *level;
@@ -114,24 +114,25 @@ impl Journal {
     }
 }
 
-// the plain line for an event, or None if it isn't worth writing down
-fn describe(event: &GameEvent) -> Option<String> {
-    let line = match event {
-        GameEvent::LevelStarted { level } => format!("Level {level}"),
-        GameEvent::MoleHit { name, damage, .. } => format!("{name} hit for {damage} damage!"),
-        GameEvent::MoleWhacked { name } => format!("{name} whacked!"),
+// the short line for an event, or None if it isn't worth writing down
+fn describe(event: &GameEvent) -> Option<TextEntry> {
+    let (style, line) = match event {
+        GameEvent::LevelStarted { level } => (TextStyle::Level, format!("Level {level}")),
+        GameEvent::MoleHit { name, damage, .. } => {
+            (TextStyle::Hit, format!("{name} hit for {damage} damage!"))
+        }
+        GameEvent::MoleWhacked { name } => (TextStyle::Whacked, format!("{name} whacked!")),
         // too many of these, they drown out the rest
         GameEvent::MoleEscaped { .. } | GameEvent::Missed => return None,
-        GameEvent::Won => String::from("You win!"),
-        GameEvent::Lost => String::from("You lose!"),
+        GameEvent::Won => (TextStyle::Won, String::from("You win!")),
+        GameEvent::Lost => (TextStyle::Lost, String::from("You lose!")),
     };
-    Some(line)
+    Some(TextEntry::new(style, line))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::message_format::TextStyle;
     use std::time::Duration;
     use tokio::time::timeout;
 
@@ -165,22 +166,31 @@ mod tests {
     #[test]
     fn other_events_get_one_plain_line() {
         let name = || String::from("Gerald");
-        for (event, expected) in [
-            (GameEvent::LevelStarted { level: 3 }, "Level 3"),
+        for (event, style, expected) in [
+            (
+                GameEvent::LevelStarted { level: 3 },
+                TextStyle::Level,
+                "Level 3",
+            ),
             (
                 GameEvent::MoleHit {
                     name: name(),
                     damage: 50,
                     hp_left: 50,
                 },
+                TextStyle::Hit,
                 "Gerald hit for 50 damage!",
             ),
-            (GameEvent::MoleWhacked { name: name() }, "Gerald whacked!"),
-            (GameEvent::Won, "You win!"),
+            (
+                GameEvent::MoleWhacked { name: name() },
+                TextStyle::Whacked,
+                "Gerald whacked!",
+            ),
+            (GameEvent::Won, TextStyle::Won, "You win!"),
         ] {
             let entries = new_journal().write_up(&event, Instant::now());
 
-            assert_eq!(entries, [TextEntry::plain(expected)]);
+            assert_eq!(entries, [TextEntry::new(style, expected)]);
         }
     }
 
@@ -191,8 +201,8 @@ mod tests {
         assert_eq!(
             entries,
             [
-                TextEntry::plain("You lose!"),
-                TextEntry::thought(LOST_ENTRY)
+                TextEntry::new(TextStyle::Lost, "You lose!"),
+                TextEntry::new(TextStyle::Thought, LOST_ENTRY)
             ]
         );
     }
@@ -277,7 +287,7 @@ mod tests {
         Journal::new(event_rx, render_tx).run().await;
 
         for expected in ["Level 1", "You win!"] {
-            assert_eq!(next_entry(&mut render_rx).await, TextEntry::plain(expected));
+            assert_eq!(next_entry(&mut render_rx).await.text, expected);
         }
         assert!(render_rx.recv().await.is_none());
     }

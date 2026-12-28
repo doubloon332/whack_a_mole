@@ -1,14 +1,18 @@
 # Commands Codex may run without asking. Keep in step with .claude/settings.json.
 
+# every git command, including push and the ones that discard work
 prefix_rule(
-    pattern = ["cargo", "fmt", "--check"],
-    match = ["cargo fmt --check"],
-    not_match = ["cargo fmt"],
+    pattern = ["git"],
+    match = ["git status", "git push origin main", "git reset --hard"],
 )
 
 prefix_rule(
-    pattern = ["cargo", ["test", "build", "clippy"]],
-    match = ["cargo test", "cargo test mole", "cargo build", "cargo clippy"],
+    pattern = ["grep"],
+)
+
+prefix_rule(
+    pattern = ["cargo", ["fmt", "test", "build", "clippy"]],
+    match = ["cargo fmt", "cargo test", "cargo test mole", "cargo build", "cargo clippy"],
     not_match = ["cargo run", "cargo add serde", "cargo publish"],
 )
 
@@ -30,7 +34,7 @@ prefix_rule(
     pattern = ["/Applications/Orca.app/Contents/Resources/bin/orca", "skills", "get"],
 )
 
-# Codex only: lets a worker report back to its coordinator
+# lets a worker report back to its coordinator
 prefix_rule(
     pattern = ["/Applications/Orca.app/Contents/Resources/bin/orca", "orchestration", "send"],
     not_match = ["/Applications/Orca.app/Contents/Resources/bin/orca orchestration worker-start"],

@@ -38,6 +38,12 @@ const CONTROLS_BANNER: &str = "Q = Quit | [ = Fewer moles and holes | ] = More m
 // how much a text panel remembers, more than the tallest terminal could show
 const MAX_TEXT_ENTRIES: usize = 500;
 
+// Journal colors
+const LEVEL_COLOR: Color = Color::LightCyan;
+const HIT_COLOR: Color = Color::Indexed(208); // orange
+const WHACKED_COLOR: Color = Color::LightGreen;
+const WON_COLOR: Color = Color::LightMagenta;
+const LOST_COLOR: Color = Color::LightRed;
 const THOUGHT_COLOR: Color = Color::Yellow;
 const THOUGHT_INDENT: &str = "  ";
 
@@ -335,6 +341,11 @@ fn newest_lines(entries: &VecDeque<TextEntry>, width: u16, height: u16) -> Vec<L
 fn entry_lines(entry: &TextEntry, width: usize) -> Vec<Line<'static>> {
     let (indent, style) = match entry.style {
         TextStyle::Plain => ("", Style::default()),
+        TextStyle::Level => ("", Style::default().fg(LEVEL_COLOR).bold()),
+        TextStyle::Hit => ("", Style::default().fg(HIT_COLOR)),
+        TextStyle::Whacked => ("", Style::default().fg(WHACKED_COLOR)),
+        TextStyle::Won => ("", Style::default().fg(WON_COLOR).bold()),
+        TextStyle::Lost => ("", Style::default().fg(LOST_COLOR).bold()),
         TextStyle::Thought => (THOUGHT_INDENT, Style::default().fg(THOUGHT_COLOR).italic()),
     };
     wrap(&entry.text, width.saturating_sub(indent.len()))
@@ -380,6 +391,7 @@ mod tests {
     use super::*;
     use crate::message_format::HoleSnapshot;
     use ratatui::{Terminal, backend::TestBackend, style::Modifier};
+    use std::collections::HashSet;
 
     fn draw_lines(screen: &Screen) -> Vec<String> {
         draw_lines_at(screen, 80, 24)
@@ -571,6 +583,26 @@ mod tests {
         assert_ne!(event.fg, thought.fg);
         assert!(thought.modifier.contains(Modifier::ITALIC));
         assert!(!event.modifier.contains(Modifier::ITALIC));
+    }
+
+    #[test]
+    fn every_kind_of_writing_has_its_own_color() {
+        let styles = [
+            TextStyle::Plain,
+            TextStyle::Level,
+            TextStyle::Hit,
+            TextStyle::Whacked,
+            TextStyle::Won,
+            TextStyle::Lost,
+            TextStyle::Thought,
+        ];
+
+        let colors: HashSet<_> = styles
+            .iter()
+            .map(|&style| entry_lines(&TextEntry::new(style, "Oh"), 30)[0].style.fg)
+            .collect();
+
+        assert_eq!(colors.len(), styles.len());
     }
 
     #[test]

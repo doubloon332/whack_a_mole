@@ -16,29 +16,9 @@
       "Bash(/Applications/Orca.app/Contents/Resources/bin/orca agent read *)",
       "Bash(/Applications/Orca.app/Contents/Resources/bin/orca worktree ps *)",
       "Bash(/Applications/Orca.app/Contents/Resources/bin/orca terminal list *)",
-      "Bash(/Applications/Orca.app/Contents/Resources/bin/orca skills get *)"
-    ],
-    "ask": [
-      "Bash(git push)",
-      "Bash(git push *)",
-      "Bash(git reset *)",
-      "Bash(git clean *)",
-      "Bash(git restore *)",
-      "Bash(git checkout *)",
-      "Bash(git switch -f *)",
-      "Bash(git switch --force *)",
-      "Bash(git switch --discard-changes *)",
-      "Bash(git branch -D *)",
-      "Bash(git stash drop *)",
-      "Bash(git stash clear)",
-      "Bash(git worktree remove *)",
-      "Bash(git -C * push)",
-      "Bash(git -C * push *)",
-      "Bash(git -C * reset *)",
-      "Bash(git -C * clean *)",
-      "Bash(git -C * restore *)",
-      "Bash(git -C * checkout *)",
-      "Bash(git -C * branch -D *)"
+      "Bash(/Applications/Orca.app/Contents/Resources/bin/orca skills get *)",
+      "Bash(/Applications/Orca.app/Contents/Resources/bin/orca orchestration send *)",
+      "Bash(orca orchestration send *)"
     ]
   }
 }
