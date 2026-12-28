@@ -9,6 +9,7 @@ mod journal;
 mod message_format;
 mod mole;
 mod renderer;
+mod thoughts;
 mod tracing_layer;
 mod whacker;
 

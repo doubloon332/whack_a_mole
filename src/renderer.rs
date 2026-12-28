@@ -3,7 +3,7 @@
 use crate::game_display::GameDisplay;
 use crate::message_format::{
     BoardLayout, BoardSnapshot, GamePanelOp, PanelContent, PanelKind, PanelOps, RenderMessage,
-    TextPanelOp,
+    TextEntry, TextPanelOp, TextStyle,
 };
 
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
@@ -14,12 +14,14 @@ use tokio::time::{self, MissedTickBehavior};
 
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::canvas::Canvas;
 use ratatui::{
     Frame,
     widgets::{Block, BorderType, Borders, Paragraph},
 };
 
+use std::collections::VecDeque;
 use std::io::stdout;
 use std::time::Duration;
 
@@ -32,6 +34,12 @@ const TOP_LEFT_PANEL_PERC: u16 = 60;
 
 // keyboard controls shown on the bottom line; keep in sync with Game::handle_key_event()
 const CONTROLS_BANNER: &str = "Q = Quit | [ = Fewer moles and holes | ] = More moles and holes";
+
+// how much a text panel remembers, more than the tallest terminal could show
+const MAX_TEXT_ENTRIES: usize = 500;
+
+const THOUGHT_COLOR: Color = Color::Yellow;
+const THOUGHT_INDENT: &str = "  ";
 
 #[derive(Debug)]
 // screen layout
@@ -63,13 +71,13 @@ impl Default for Screen {
                 Panel {
                     panel_kind: PanelKind::Status,
                     title: String::from("Journal"),
-                    content: PanelContent::Text(String::from("")),
+                    content: PanelContent::Text(VecDeque::new()),
                     border_color: Color::Magenta,
                 },
                 Panel {
                     panel_kind: PanelKind::Debug,
                     title: String::from("Debug"),
-                    content: PanelContent::Text(String::from("")),
+                    content: PanelContent::Text(VecDeque::new()),
                     border_color: Color::Cyan,
                 },
             ],
@@ -185,18 +193,8 @@ impl Renderer {
                             }
                         }
                         PanelOps::Text(text_op) => {
-                            if let PanelContent::Text(s) = &mut panel.content {
-                                match text_op {
-                                    TextPanelOp::Append(t) => {
-                                        s.push_str(&t);
-                                    }
-                                    TextPanelOp::Replace(t) => {
-                                        s.replace_range(.., &t);
-                                    }
-                                    TextPanelOp::Clear => {
-                                        s.clear();
-                                    }
-                                }
+                            if let PanelContent::Text(entries) = &mut panel.content {
+                                update_text(entries, text_op);
                             }
                         }
                     }
@@ -262,26 +260,16 @@ fn render(frame: &mut Frame, screen: &Screen) -> BoardLayout {
         };
 
         match &panel.content {
-            PanelContent::Text(s) => {
-                // the Debug panel follows its tail, the others render from the top (for now)
-                let scroll_y = match panel.panel_kind {
-                    PanelKind::Debug | PanelKind::Status => {
-                        let total_lines = s.lines().count() as u16;
-                        let inner_height = area.height.saturating_sub(2);
-                        total_lines.saturating_sub(inner_height)
-                    }
-                    PanelKind::Game => 0,
-                };
-
-                // create Debug & Status Paragraph widgets
-                let widget = Paragraph::new(s.as_str()).scroll((scroll_y, 0)).block(
-                    Block::new()
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(panel.border_color))
-                        .title(panel.title.as_str())
-                        .border_type(BorderType::Rounded),
-                );
-                frame.render_widget(widget, area);
+            PanelContent::Text(entries) => {
+                // draw borders & title
+                let border = Block::new()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(panel.border_color))
+                    .title(panel.title.as_str())
+                    .border_type(BorderType::Rounded);
+                let text_area = border.inner(area);
+                let lines = newest_lines(entries, text_area.width, text_area.height);
+                frame.render_widget(Paragraph::new(lines).block(border), area);
             }
             PanelContent::Board(snapshot) => {
                 // draw borders & title
@@ -313,14 +301,92 @@ fn render(frame: &mut Frame, screen: &Screen) -> BoardLayout {
     board_layout
 }
 
+// apply an operation to a text panel's contents
+fn update_text(entries: &mut VecDeque<TextEntry>, op: TextPanelOp) {
+    match op {
+        TextPanelOp::Append(entry) => {
+            entries.push_back(entry);
+            if entries.len() > MAX_TEXT_ENTRIES {
+                entries.pop_front();
+            }
+        }
+        TextPanelOp::Replace(entry) => *entries = VecDeque::from([entry]),
+        TextPanelOp::Clear => entries.clear(),
+    }
+}
+
+// the end of a text panel's contents, wrapped to its width: as many lines as fit its height
+fn newest_lines(entries: &VecDeque<TextEntry>, width: u16, height: u16) -> Vec<Line<'static>> {
+    let height = usize::from(height);
+    // work backwards, so that only entries that will be seen are wrapped
+    let mut lines = vec![];
+    for entry in entries.iter().rev() {
+        if lines.len() >= height {
+            break;
+        }
+        lines.extend(entry_lines(entry, usize::from(width)).into_iter().rev());
+    }
+    lines.truncate(height);
+    lines.reverse();
+    lines
+}
+
+// one entry, styled & wrapped with every line indented alike
+fn entry_lines(entry: &TextEntry, width: usize) -> Vec<Line<'static>> {
+    let (indent, style) = match entry.style {
+        TextStyle::Plain => ("", Style::default()),
+        TextStyle::Thought => (THOUGHT_INDENT, Style::default().fg(THOUGHT_COLOR).italic()),
+    };
+    wrap(&entry.text, width.saturating_sub(indent.len()))
+        .into_iter()
+        .map(|line| Line::styled(format!("{indent}{line}"), style))
+        .collect()
+}
+
+// split text into lines at word boundaries (ratatui's own wrapping can't keep an indent)
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let text_width = |s: &str| Span::raw(s).width();
+    let mut lines = vec![];
+    for paragraph in text.lines() {
+        let mut line = String::new();
+        for word in paragraph.split_whitespace() {
+            if !line.is_empty() {
+                if text_width(&line) + 1 + text_width(word) <= width {
+                    line.push(' ');
+                } else {
+                    lines.push(std::mem::take(&mut line));
+                }
+            }
+            if text_width(word) <= width {
+                line.push_str(word);
+                continue;
+            }
+            // too long for any line, so break it wherever it runs out of room
+            for c in word.chars() {
+                line.push(c);
+                if text_width(&line) > width && line.chars().count() > 1 {
+                    line.pop();
+                    lines.push(std::mem::replace(&mut line, String::from(c)));
+                }
+            }
+        }
+        lines.push(line);
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::message_format::HoleSnapshot;
-    use ratatui::{Terminal, backend::TestBackend};
+    use ratatui::{Terminal, backend::TestBackend, style::Modifier};
 
     fn draw_lines(screen: &Screen) -> Vec<String> {
-        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        draw_lines_at(screen, 80, 24)
+    }
+
+    fn draw_lines_at(screen: &Screen, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|frame| {
                 render(frame, screen);
@@ -429,5 +495,132 @@ mod tests {
                 assert!(inside_border || a == b, "drew outside the panel at {x}/{y}");
             }
         }
+    }
+
+    fn screen_with(kind: PanelKind, entries: impl IntoIterator<Item = TextEntry>) -> Screen {
+        let mut screen = Screen::new();
+        screen.panel_mut(kind).unwrap().content = PanelContent::Text(entries.into_iter().collect());
+        screen
+    }
+
+    // what's written in the Journal on an 80x24 terminal, without the blank lines
+    fn journal_lines(screen: &Screen) -> Vec<String> {
+        draw_lines(screen)[1..15]
+            .iter()
+            .map(|line| line.chars().skip(49).take(30).collect::<String>())
+            .map(|line| line.trim_end().to_string())
+            .filter(|line| !line.is_empty())
+            .collect()
+    }
+
+    #[test]
+    fn long_journal_entries_wrap_at_words_and_thoughts_stay_indented() {
+        let screen = screen_with(
+            PanelKind::Status,
+            [
+                TextEntry::plain("Bartholomew hit for 50 damage, and then some!"),
+                TextEntry::thought("Two of the gateposts have asked to be seen separately."),
+            ],
+        );
+
+        // the Journal is 30 columns wide inside its border
+        assert_eq!(
+            journal_lines(&screen),
+            [
+                "Bartholomew hit for 50 damage,",
+                "and then some!",
+                "  Two of the gateposts have",
+                "  asked to be seen separately.",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_word_too_long_for_a_line_is_broken_rather_than_cut_off() {
+        let screen = screen_with(
+            PanelKind::Status,
+            [TextEntry::thought(format!("Oh {}", "a".repeat(40)))],
+        );
+
+        assert_eq!(
+            journal_lines(&screen),
+            [
+                String::from("  Oh"),
+                format!("  {}", "a".repeat(28)),
+                format!("  {}", "a".repeat(12)),
+            ]
+        );
+    }
+
+    #[test]
+    fn thoughts_look_different_from_event_lines() {
+        let screen = screen_with(
+            PanelKind::Status,
+            [TextEntry::plain("Event"), TextEntry::thought("Thought")],
+        );
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| {
+                render(frame, &screen);
+            })
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let (event, thought) = (&buffer[(49, 1)], &buffer[(51, 2)]);
+        assert_eq!((event.symbol(), thought.symbol()), ("E", "T"));
+        assert_ne!(event.fg, thought.fg);
+        assert!(thought.modifier.contains(Modifier::ITALIC));
+        assert!(!event.modifier.contains(Modifier::ITALIC));
+    }
+
+    #[test]
+    fn text_panels_show_the_newest_entry_at_any_size() {
+        for kind in [PanelKind::Status, PanelKind::Debug] {
+            let entries = (0..100).map(|i| TextEntry::thought(format!("entry {i} is a wide one")));
+            let screen = screen_with(kind, entries);
+
+            // as if the terminal were being resized
+            for (width, height) in [(80, 24), (50, 12), (200, 60), (80, 24)] {
+                let text = draw_lines_at(&screen, width, height).concat();
+                assert!(text.contains("entry 99"), "{kind:?} at {width}x{height}");
+                assert!(!text.contains("entry 0 "), "{kind:?} at {width}x{height}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_newest_text_ends_on_the_last_line_of_a_full_journal() {
+        let entries = (0..100)
+            .map(|i| TextEntry::plain(format!("entry {i} is long enough to need wrapping")));
+        let screen = screen_with(PanelKind::Status, entries);
+
+        let lines = journal_lines(&screen);
+
+        assert_eq!(lines.len(), 14);
+        assert_eq!(lines[12..], ["entry 99 is long enough to", "need wrapping"]);
+    }
+
+    #[test]
+    fn tiny_terminals_do_not_crash_the_text_panels() {
+        let screen = screen_with(PanelKind::Status, [TextEntry::thought("Oh dear")]);
+
+        for width in 1..12 {
+            for height in 1..12 {
+                draw_lines_at(&screen, width, height);
+            }
+        }
+    }
+
+    #[test]
+    fn old_entries_are_dropped_once_a_panel_is_full() {
+        let mut entries = VecDeque::new();
+
+        for i in 0..MAX_TEXT_ENTRIES + 10 {
+            let entry = TextEntry::plain(i.to_string());
+            update_text(&mut entries, TextPanelOp::Append(entry));
+        }
+
+        assert_eq!(entries.len(), MAX_TEXT_ENTRIES);
+        assert_eq!(entries[0].text, "10");
     }
 }

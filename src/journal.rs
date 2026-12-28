@@ -1,15 +1,29 @@
-// Journal - the gardener's running account of the game, written from the events Game sends
+// Journal - the gardener's running account of the game, written from the events Game sends,
+// with his own thoughts in between
 
 use crate::message_format::{
-    GameEvent, PanelKind, PanelOps, PanelUpdate, RenderMessage, TextPanelOp,
+    GameEvent, PanelKind, PanelOps, PanelUpdate, RenderMessage, TextEntry, TextPanelOp,
 };
+use crate::thoughts::{Thoughts, decline, thought_gap};
 
 use tokio::sync::mpsc;
+use tokio::time::sleep_until;
+
+use std::time::Instant;
+
+// the last entry, once the moles have won
+const LOST_ENTRY: &str = "The lawn's theirs. So is the shed. Last night they were in the kitchen, \
+    putting the chairs in rows. This morning there was one cup of tea made, and it wasn't for me. \
+    I've handed over the keys. I'm in the hole now. It's dry, mostly.";
 
 #[derive(Debug)]
 pub struct Journal {
     event_rx: mpsc::Receiver<GameEvent>,
     render_tx: mpsc::Sender<RenderMessage>,
+    level: u32,
+    level_started_at: Instant,
+    next_thought_at: Option<Instant>, // None unless a level is being played
+    thoughts: Thoughts,
 }
 
 impl Journal {
@@ -20,20 +34,83 @@ impl Journal {
         Self {
             event_rx,
             render_tx,
+            level: 1,
+            level_started_at: Instant::now(),
+            next_thought_at: None,
+            thoughts: Thoughts::default(),
         }
     }
 
-    // write up each event until Game or Renderer goes away
+    // write up each event, & any thoughts in between, until Game or Renderer goes away
     pub async fn run(mut self) {
-        while let Some(event) = self.event_rx.recv().await {
-            let line = RenderMessage::Panel(PanelUpdate {
-                target: PanelKind::Status,
-                op: PanelOps::Text(TextPanelOp::Append(describe(&event) + "\n")),
-            });
-            if self.render_tx.send(line).await.is_err() {
-                break;
+        loop {
+            let thought_at = self.next_thought_at;
+            let entries = tokio::select! {
+                event = self.event_rx.recv() => match event {
+                    Some(event) => self.write_up(&event, Instant::now()),
+                    None => return,
+                },
+                // the time is worked out even when there's no thought to wait for
+                _ = sleep_until(thought_at.unwrap_or_else(Instant::now).into()),
+                    if thought_at.is_some() =>
+                {
+                    Vec::from_iter(self.think(Instant::now()))
+                }
+            };
+            for entry in entries {
+                if self.send(entry).await.is_err() {
+                    return;
+                }
             }
         }
+    }
+
+    async fn send(&self, entry: TextEntry) -> Result<(), mpsc::error::SendError<RenderMessage>> {
+        self.render_tx
+            .send(RenderMessage::Panel(PanelUpdate {
+                target: PanelKind::Status,
+                op: PanelOps::Text(TextPanelOp::Append(entry)),
+            }))
+            .await
+    }
+
+    // what to write about an event, which can also start or stop his thoughts
+    fn write_up(&mut self, event: &GameEvent, now: Instant) -> Vec<TextEntry> {
+        let mut entries = vec![TextEntry::plain(describe(event))];
+        match event {
+            GameEvent::LevelStarted { level } => {
+                self.level = *level;
+                self.level_started_at = now;
+                // keep any thought already on its way, or short levels would keep putting it off
+                self.next_thought_at.get_or_insert(now + thought_gap());
+            }
+            GameEvent::Won => self.next_thought_at = None,
+            GameEvent::Lost => {
+                self.next_thought_at = None;
+                entries.push(TextEntry::thought(LOST_ENTRY));
+            }
+            _ => {}
+        }
+        entries
+    }
+
+    // his next thought, if it's due
+    fn think(&mut self, now: Instant) -> Option<TextEntry> {
+        if self.next_thought_at.is_none_or(|due| now < due) {
+            return None;
+        }
+        self.next_thought_at = Some(now + thought_gap());
+        self.thoughts
+            .next(self.decline(now))
+            .map(TextEntry::thought)
+    }
+
+    // how far gone he is right now
+    fn decline(&self, now: Instant) -> f32 {
+        decline(
+            self.level,
+            now.saturating_duration_since(self.level_started_at),
+        )
     }
 }
 
@@ -52,34 +129,159 @@ fn describe(event: &GameEvent) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::message_format::TextStyle;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    // a journal whose channels aren't used
+    fn new_journal() -> Journal {
+        let (_, event_rx) = mpsc::channel(1);
+        let (render_tx, _) = mpsc::channel(1);
+        Journal::new(event_rx, render_tx)
+    }
+
+    async fn next_entry(render_rx: &mut mpsc::Receiver<RenderMessage>) -> TextEntry {
+        match render_rx.recv().await {
+            Some(RenderMessage::Panel(PanelUpdate {
+                target: PanelKind::Status,
+                op: PanelOps::Text(TextPanelOp::Append(entry)),
+            })) => entry,
+            other => panic!("expected a journal entry, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_event_gets_one_plain_line() {
+        let name = || String::from("Gerald");
+        for (event, expected) in [
+            (GameEvent::LevelStarted { level: 3 }, "Level 3"),
+            (
+                GameEvent::MoleHit {
+                    name: name(),
+                    damage: 50,
+                    hp_left: 50,
+                },
+                "Gerald hit for 50 damage!",
+            ),
+            (GameEvent::MoleWhacked { name: name() }, "Gerald whacked!"),
+            (GameEvent::MoleEscaped { name: name() }, "Gerald got away!"),
+            (GameEvent::Missed, "Missed!"),
+            (GameEvent::Won, "You win!"),
+        ] {
+            let entries = new_journal().write_up(&event, Instant::now());
+
+            assert_eq!(entries, [TextEntry::plain(expected)]);
+        }
+    }
+
+    #[test]
+    fn losing_adds_his_last_entry() {
+        let entries = new_journal().write_up(&GameEvent::Lost, Instant::now());
+
+        assert_eq!(
+            entries,
+            [
+                TextEntry::plain("You lose!"),
+                TextEntry::thought(LOST_ENTRY)
+            ]
+        );
+    }
+
+    #[test]
+    fn he_has_a_thought_each_time_one_is_due_but_not_before() {
+        let start = Instant::now();
+        let mut journal = new_journal();
+        assert_eq!(journal.next_thought_at, None, "no level has started");
+        journal.write_up(&GameEvent::LevelStarted { level: 1 }, start);
+
+        let mut previous = start;
+        for _ in 0..5 {
+            let due = journal.next_thought_at.unwrap();
+            assert!(due > previous);
+            assert_eq!(journal.think(due - Duration::from_millis(1)), None);
+
+            let thought = journal.think(due).unwrap();
+
+            assert_eq!(thought.style, TextStyle::Thought);
+            assert_eq!(journal.think(due), None, "one thought at a time");
+            previous = due;
+        }
+    }
+
+    #[test]
+    fn events_do_not_change_when_the_next_thought_is_due() {
+        let start = Instant::now();
+        let mut journal = new_journal();
+        journal.write_up(&GameEvent::LevelStarted { level: 1 }, start);
+        let due = journal.next_thought_at;
+        assert!(due.is_some());
+
+        let later = start + Duration::from_secs(1);
+        journal.write_up(&GameEvent::Missed, later);
+        // short levels mustn't keep putting it off
+        journal.write_up(&GameEvent::LevelStarted { level: 2 }, later);
+
+        assert_eq!(journal.next_thought_at, due);
+    }
+
+    #[test]
+    fn his_decline_follows_the_level_and_the_time_spent_in_it() {
+        let start = Instant::now();
+        let minute = Duration::from_secs(60);
+        let mut journal = new_journal();
+
+        journal.write_up(&GameEvent::LevelStarted { level: 1 }, start);
+        assert_eq!(journal.decline(start + minute), decline(1, minute));
+
+        journal.write_up(&GameEvent::LevelStarted { level: 4 }, start + minute);
+        assert_eq!(journal.decline(start + minute), decline(4, Duration::ZERO));
+    }
+
+    #[test]
+    fn he_stops_thinking_once_the_game_is_over_until_the_next_one() {
+        for ending in [GameEvent::Won, GameEvent::Lost] {
+            let start = Instant::now();
+            let much_later = start + Duration::from_secs(3600);
+            let mut journal = new_journal();
+            journal.write_up(&GameEvent::LevelStarted { level: 1 }, start);
+            assert!(journal.next_thought_at.is_some());
+
+            journal.write_up(&ending, start);
+            journal.write_up(&GameEvent::Missed, start); // a late event changes nothing
+            assert_eq!(journal.think(much_later), None);
+
+            journal.write_up(&GameEvent::LevelStarted { level: 1 }, start);
+            assert!(journal.think(much_later).is_some());
+        }
+    }
 
     #[tokio::test]
     async fn writes_a_line_per_event_until_the_game_ends() {
         let (event_tx, event_rx) = mpsc::channel(2);
         let (render_tx, mut render_rx) = mpsc::channel(2);
-        for event in [
-            GameEvent::LevelStarted { level: 1 },
-            GameEvent::MoleHit {
-                name: String::from("Ed"),
-                damage: 50,
-                hp_left: 50,
-            },
-        ] {
+        for event in [GameEvent::LevelStarted { level: 1 }, GameEvent::Missed] {
             event_tx.send(event).await.unwrap();
         }
         drop(event_tx);
 
         Journal::new(event_rx, render_tx).run().await;
 
-        for expected in ["Level 1\n", "Ed hit for 50 damage!\n"] {
-            match render_rx.recv().await {
-                Some(RenderMessage::Panel(PanelUpdate {
-                    target: PanelKind::Status,
-                    op: PanelOps::Text(TextPanelOp::Append(line)),
-                })) => assert_eq!(line, expected),
-                other => panic!("expected a journal line, got {other:?}"),
-            }
+        for expected in ["Level 1", "Missed!"] {
+            assert_eq!(next_entry(&mut render_rx).await, TextEntry::plain(expected));
         }
         assert!(render_rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn writes_a_thought_when_one_is_due_without_waiting_for_an_event() {
+        let (_event_tx, event_rx) = mpsc::channel(1);
+        let (render_tx, mut render_rx) = mpsc::channel(1);
+        let mut journal = Journal::new(event_rx, render_tx);
+        journal.next_thought_at = Some(Instant::now());
+
+        tokio::spawn(journal.run());
+
+        let entry = timeout(Duration::from_secs(1), next_entry(&mut render_rx)).await;
+        assert_eq!(entry.unwrap().style, TextStyle::Thought);
     }
 }
