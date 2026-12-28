@@ -32,7 +32,8 @@ pub struct BoardLayout {
 
 impl BoardLayout {
     pub fn hole_at(&self, position: Position) -> Option<usize> {
-        self.holes.iter().position(|area| area.contains(position))
+        // holes overlap on tiny screens, where the last one drawn is on top
+        self.holes.iter().rposition(|area| area.contains(position))
     }
 }
 
@@ -98,4 +99,19 @@ pub enum PanelKind {
     Game,
     Status,
     Debug,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_hole_drawn_on_top_where_holes_overlap() {
+        let layout = BoardLayout {
+            holes: vec![Rect::new(0, 0, 3, 1), Rect::new(2, 0, 3, 1)],
+        };
+
+        assert_eq!(layout.hole_at((1, 0).into()), Some(0));
+        assert_eq!(layout.hole_at((2, 0).into()), Some(1));
+    }
 }

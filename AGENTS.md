@@ -23,7 +23,9 @@ between tasks with locks.
 - `journal.rs`: turns game events into Journal text. `PanelKind::Status` is the Journal panel.
 - `renderer.rs`: panels and the terminal. Draws only when there's something new.
 - `game_display.rs`: draws the garden. The only code that knows where holes are on screen.
-- `config.rs`: every setting that affects difficulty. Don't hard-code these anywhere else.
+- `config.rs`: HP, damage, escapes and mole timings. Don't hard-code these anywhere else. The
+  number of moles and holes is still set in `game.rs`.
+- `main.rs`: starts the tasks. If one fails, it stops the rest so the terminal is always reset.
 - `message_format.rs`: all message types. Other work depends on these, so say so if you change one.
 
 The Renderer must never wait on Game or Journal, or the bounded channels could deadlock.

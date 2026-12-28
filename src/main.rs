@@ -13,10 +13,13 @@ mod tracing_layer;
 mod whacker;
 
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 use tracing_appender;
 use tracing_subscriber::prelude::*;
 
 use chrono::Local;
+
+use std::io;
 
 use config::GameConfig;
 use game::Game;
@@ -86,25 +89,62 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let renderer = Renderer::new(renderer_rx, trace_debug_rx, layout_tx, shutdown_rx);
 
-    let game_task = tokio::spawn(game.run());
+    let mut tasks = JoinSet::new();
+    tasks.spawn(game.run());
     tracing::info!("Spawned game task");
-    let journal_task = tokio::spawn(journal.run());
+    tasks.spawn(async {
+        journal.run().await;
+        Ok(())
+    });
     tracing::info!("Spawned journal task");
-    let renderer_task = tokio::spawn(renderer.run());
+    tasks.spawn(renderer.run());
     tracing::info!("Spawned renderer task");
 
-    let (game_res, journal_res, renderer_res) =
-        tokio::join!(game_task, journal_task, renderer_task);
-
-    if let Err(e) = game_res {
-        tracing::error!("Tokio task for Game failed: {e:?}");
-    }
-    if let Err(e) = journal_res {
-        tracing::error!("Tokio task for Journal failed: {e:?}");
-    }
-    if let Err(e) = renderer_res {
-        tracing::error!("Tokio task for Renderer failed: {e:?}");
-    }
+    wait_for_all(tasks).await;
 
     Ok(())
+}
+
+// wait for every task to finish; if one fails, stop the rest so that Renderer resets the terminal
+async fn wait_for_all(mut tasks: JoinSet<io::Result<()>>) {
+    while let Some(result) = tasks.join_next().await {
+        match result {
+            Ok(Ok(())) => {}
+            Err(e) if e.is_cancelled() => {} // stopped below
+            Ok(Err(e)) => {
+                tracing::error!("Stopping the game, a task failed: {e}");
+                tasks.abort_all();
+            }
+            Err(e) => {
+                tracing::error!("Stopping the game, a task panicked: {e}");
+                tasks.abort_all();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::pending;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn one_failed_task_stops_the_others() {
+        for panics in [true, false] {
+            let mut tasks = JoinSet::new();
+            tasks.spawn(pending());
+            tasks.spawn(async move {
+                if panics {
+                    panic!("this panic is part of the test");
+                }
+                Err(io::Error::other("this error is part of the test"))
+            });
+
+            let stopped = timeout(Duration::from_millis(100), wait_for_all(tasks)).await;
+
+            assert!(stopped.is_ok(), "panics: {panics}");
+        }
+    }
 }

@@ -1,0 +1,31 @@
+# Commands Codex may run without asking. Keep in step with .claude/settings.json.
+
+prefix_rule(
+    pattern = ["cargo", "fmt", "--check"],
+    match = ["cargo fmt --check"],
+    not_match = ["cargo fmt"],
+)
+
+prefix_rule(
+    pattern = ["cargo", ["test", "build", "clippy"]],
+    match = ["cargo test", "cargo test mole", "cargo build", "cargo clippy"],
+    not_match = ["cargo run", "cargo add serde", "cargo publish"],
+)
+
+prefix_rule(
+    pattern = ["/Applications/Orca.app/Contents/Resources/bin/orca", "agent", ["list", "read"]],
+    not_match = ["/Applications/Orca.app/Contents/Resources/bin/orca agent launch"],
+)
+
+prefix_rule(
+    pattern = ["/Applications/Orca.app/Contents/Resources/bin/orca", "worktree", "ps"],
+    not_match = ["/Applications/Orca.app/Contents/Resources/bin/orca worktree rm"],
+)
+
+prefix_rule(
+    pattern = ["/Applications/Orca.app/Contents/Resources/bin/orca", "terminal", "list"],
+)
+
+prefix_rule(
+    pattern = ["/Applications/Orca.app/Contents/Resources/bin/orca", "skills", "get"],
+)
