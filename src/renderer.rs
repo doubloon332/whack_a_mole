@@ -2,8 +2,12 @@
 
 use crate::game_display::GameDisplay;
 use crate::message_format::{
-    BoardSnapshot, GamePanelOp, PanelContent, PanelKind, PanelOps, RenderMessage, TextPanelOp,
+    BoardLayout, BoardSnapshot, GamePanelOp, PanelContent, PanelKind, PanelOps, RenderMessage,
+    TextPanelOp,
 };
+
+use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
+use crossterm::execute;
 
 use tokio::sync::{mpsc, watch};
 use tokio::time::{self, MissedTickBehavior};
@@ -16,6 +20,7 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Paragraph},
 };
 
+use std::io::stdout;
 use std::time::Duration;
 
 // a little less than 60fps
@@ -96,6 +101,7 @@ pub struct Renderer {
     terminal: ratatui::DefaultTerminal, // terminal object with Backend generic
     render_rx: mpsc::Receiver<RenderMessage>,
     trace_rx: mpsc::UnboundedReceiver<RenderMessage>,
+    layout_tx: watch::Sender<BoardLayout>, // tells Game where the holes are on screen
     shutdown_rx: watch::Receiver<bool>,
     tick_duration: u64,
     screen: Screen,
@@ -105,12 +111,18 @@ impl Renderer {
     pub fn new(
         game_rx: mpsc::Receiver<RenderMessage>,
         deb_rx: mpsc::UnboundedReceiver<RenderMessage>,
+        layout_tx: watch::Sender<BoardLayout>,
         quit_rx: watch::Receiver<bool>,
     ) -> Self {
+        let terminal = ratatui::init();
+        if let Err(e) = execute!(stdout(), EnableMouseCapture) {
+            tracing::error!("Couldn't turn on mouse input: {e}");
+        }
         Renderer {
-            terminal: ratatui::init(),
+            terminal,
             render_rx: game_rx,
             trace_rx: deb_rx,
+            layout_tx,
             shutdown_rx: quit_rx,
             tick_duration: RENDER_TICK_DURATION_IN_MILLIS,
             screen: Screen::new(),
@@ -193,21 +205,31 @@ impl Renderer {
         }
     }
 
-    // draw the current screen as supplied by render()
+    // draw the current screen as supplied by render(), telling Game if any holes moved
     pub fn draw(&mut self) -> std::io::Result<()> {
-        self.terminal.draw(|frame| render(frame, &self.screen))?;
+        let mut layout = BoardLayout::default();
+        self.terminal
+            .draw(|frame| layout = render(frame, &self.screen))?;
+        self.layout_tx.send_if_modified(|current| {
+            let changed = *current != layout;
+            *current = layout;
+            changed
+        });
         Ok(())
     }
 }
 // terminal teardown
 impl Drop for Renderer {
     fn drop(&mut self) {
+        let _ = execute!(stdout(), DisableMouseCapture);
         ratatui::restore();
     }
 }
 
-// draw a frame to the screen
-fn render(frame: &mut Frame, screen: &Screen) {
+// draw a frame to the screen, returning where the holes were drawn
+fn render(frame: &mut Frame, screen: &Screen) -> BoardLayout {
+    let mut board_layout = BoardLayout::default();
+
     // reserve the bottom line for the controls banner
     let [panels_area, banner_area] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
@@ -273,10 +295,11 @@ fn render(frame: &mut Frame, screen: &Screen) {
 
                 // draw the game board using GameDisplay
                 let game_display = GameDisplay::new();
-                game_display.render(frame, board_area, snapshot);
+                board_layout = game_display.render(frame, board_area, snapshot);
             }
         }
     }
+    board_layout
 }
 
 #[cfg(test)]
@@ -287,7 +310,11 @@ mod tests {
 
     fn draw_lines(screen: &Screen) -> Vec<String> {
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        terminal.draw(|frame| render(frame, screen)).unwrap();
+        terminal
+            .draw(|frame| {
+                render(frame, screen);
+            })
+            .unwrap();
         // the backend wraps each line in quotes
         let text = terminal.backend().to_string();
         text.lines()
@@ -300,7 +327,9 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(80, 21)).unwrap();
 
         terminal
-            .draw(|frame| render(frame, &Screen::new()))
+            .draw(|frame| {
+                render(frame, &Screen::new());
+            })
             .unwrap();
 
         let screen = terminal.backend().to_string();
@@ -311,6 +340,28 @@ mod tests {
         assert!(lines[0].contains("Garden") && lines[0].contains("Journal"));
         assert!(lines[14].contains("Debug"));
         assert!(lines[19].contains('╰'));
+    }
+
+    #[test]
+    fn reported_hole_areas_are_screen_positions_inside_the_garden() {
+        let mut screen = Screen::new();
+        let hole = HoleSnapshot {
+            pos_x: 0,
+            pos_y: 0,
+            mole_height: 0.0,
+        };
+        screen.panel_mut(PanelKind::Game).unwrap().content =
+            PanelContent::Board(BoardSnapshot { holes: vec![hole] });
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut layout = BoardLayout::default();
+
+        terminal
+            .draw(|frame| layout = render(frame, &screen))
+            .unwrap();
+
+        // the middle of the Garden, and its top left border
+        assert_eq!(layout.hole_at((24, 8).into()), Some(0));
+        assert_eq!(layout.hole_at((0, 0).into()), None);
     }
 
     #[test]

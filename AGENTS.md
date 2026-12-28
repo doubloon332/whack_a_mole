@@ -1,0 +1,45 @@
+# Working on whack_a_mole
+
+A Whac-a-Mole game for the terminal, in Rust with ratatui, crossterm and tokio.
+
+## Architecture
+
+Independent structs run as their own tokio tasks and pass messages to each other. **Keep this
+pattern.** It's a priority, though not at the expense of sensible decisions. Don't share state
+between tasks with locks.
+
+| From | To | Message | Channel |
+|---|---|---|---|
+| Game | Renderer | `RenderMessage`: what to show | bounded mpsc |
+| Game | Journal | `GameEvent`: what happened | bounded mpsc |
+| Journal | Renderer | `RenderMessage`: text for the Journal panel | clone of Game's sender |
+| Renderer | Game | `BoardLayout`: where the holes were drawn | watch (only the latest matters) |
+| TracingLayer | Renderer | `RenderMessage`: text for the Debug panel | unbounded mpsc |
+| Game | Renderer | shutdown | watch |
+
+- `game.rs`: rules, input and the 16ms game clock. Messages are buffered and sent on each tick.
+- `mole.rs`: one mole's stages and timing. The Game passes in the time; moles never read the clock
+  after they're created.
+- `journal.rs`: turns game events into Journal text. `PanelKind::Status` is the Journal panel.
+- `renderer.rs`: panels and the terminal. Draws only when there's something new.
+- `game_display.rs`: draws the garden. The only code that knows where holes are on screen.
+- `config.rs`: every setting that affects difficulty. Don't hard-code these anywhere else.
+- `message_format.rs`: all message types. Other work depends on these, so say so if you change one.
+
+The Renderer must never wait on Game or Journal, or the bounded channels could deadlock.
+
+## Code style
+
+- Idiomatic, readable Rust comes first. A small diff is a bonus.
+- Stick to the task. Mention unrelated problems instead of fixing them.
+- Short `//` comments explaining why, in the style of the existing code.
+- No new dependencies without asking.
+
+## Testing
+
+- Write the test first and watch it fail.
+- Test behaviour, including the drawn output, using ratatui's `TestBackend`.
+- Pass times in rather than sleeping.
+- `cargo test` and `cargo fmt --check` must pass. Don't add new `cargo clippy` warnings.
+- The garden must work on an 80x24 terminal with 5 to 25 holes.
+- Don't commit `logs/` or `target/`.

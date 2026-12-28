@@ -1,0 +1,43 @@
+// GameConfig - every setting that decides how hard the game is, in one place
+
+use std::ops::RangeInclusive;
+use std::time::Duration;
+
+#[derive(Debug, Clone)]
+pub struct GameConfig {
+    pub mole_hp: u32,
+    pub whacker_damage: u32, // taken off a mole's HP by each hit
+    pub max_escapes: u32,    // more escapes than this in one level loses the game
+    pub mole_timings: MoleTimings,
+}
+
+impl Default for GameConfig {
+    fn default() -> Self {
+        Self {
+            mole_hp: 100,
+            whacker_damage: 50,
+            max_escapes: 10,
+            mole_timings: MoleTimings::default(),
+        }
+    }
+}
+
+// how long a mole spends in each stage; ranges are picked from at random every time
+#[derive(Debug, Clone)]
+pub struct MoleTimings {
+    pub down: RangeInclusive<Duration>,
+    pub rise: Duration,
+    pub up: RangeInclusive<Duration>,
+    pub sink: Duration,
+}
+
+impl Default for MoleTimings {
+    fn default() -> Self {
+        Self {
+            down: Duration::from_millis(2000)..=Duration::from_millis(5000),
+            rise: Duration::from_millis(400),
+            up: Duration::from_millis(1500)..=Duration::from_millis(3000),
+            sink: Duration::from_millis(400),
+        }
+    }
+}

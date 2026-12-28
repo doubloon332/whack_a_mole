@@ -1,5 +1,41 @@
 // Message formats for cross-task communication
 
+use ratatui::layout::{Position, Rect};
+
+// something that happened in the game, sent from Game -> Journal
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GameEvent {
+    LevelStarted {
+        level: u32,
+    },
+    MoleHit {
+        name: String,
+        damage: u32,
+        hp_left: u32, // a hit that leaves 0 is followed by MoleWhacked
+    },
+    MoleWhacked {
+        name: String,
+    },
+    MoleEscaped {
+        name: String,
+    },
+    Missed, // the whacker came down on nothing
+    Won,
+    Lost,
+}
+
+// where each hole was last drawn, in screen cells, sent from Renderer -> Game
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BoardLayout {
+    pub holes: Vec<Rect>, // in the same order as BoardSnapshot's holes
+}
+
+impl BoardLayout {
+    pub fn hole_at(&self, position: Position) -> Option<usize> {
+        self.holes.iter().position(|area| area.contains(position))
+    }
+}
+
 #[derive(Debug)]
 // message to be passed between Game & Renderer
 pub enum RenderMessage {

@@ -1,14 +1,19 @@
 // Game - manages the game state, i.e. moles, whacker, gameboard, run loop, etc
 
+use crate::config::GameConfig;
 use crate::hole::Hole;
 use crate::message_format::{
-    BoardSnapshot, GamePanelOp, HoleSnapshot, PanelKind, PanelOps, PanelUpdate, RenderMessage,
+    BoardLayout, BoardSnapshot, GameEvent, GamePanelOp, HoleSnapshot, PanelKind, PanelOps,
+    PanelUpdate, RenderMessage,
 };
 use crate::mole::Mole;
 
-use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{
+    Event, EventStream, KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
+};
 
 use futures_util::StreamExt;
+use ratatui::layout::Position;
 use tokio::sync::{mpsc, watch};
 use tokio::time;
 
@@ -42,30 +47,44 @@ const MOLE_NAME_FILE: &str = "./mole_names.txt";
 pub struct Game {
     exit: bool,
     tick_duration: u64,
+    config: GameConfig,
     pub num_moles: u64,
     pub num_holes: u64,
     moles: Vec<Mole>,
     mole_names: Vec<String>,
     holes: Vec<Hole>,
     render_tx: mpsc::Sender<RenderMessage>,
+    event_tx: mpsc::Sender<GameEvent>,
+    layout_rx: watch::Receiver<BoardLayout>, // where Renderer last drew the holes
     shutdown_tx: watch::Sender<bool>,
     panel_update_buffer: Vec<RenderMessage>,
+    event_buffer: Vec<GameEvent>,
 }
 
 impl Game {
     // create a new game
-    pub fn new(game_tx: mpsc::Sender<RenderMessage>, quit_tx: watch::Sender<bool>) -> Self {
+    pub fn new(
+        config: GameConfig,
+        game_tx: mpsc::Sender<RenderMessage>,
+        event_tx: mpsc::Sender<GameEvent>,
+        layout_rx: watch::Receiver<BoardLayout>,
+        quit_tx: watch::Sender<bool>,
+    ) -> Self {
         Self {
             exit: false,
             tick_duration: GAME_TICK_DURATION_IN_MILLIS,
             num_moles: GAME_DEFAULT_NUM_MOLES,
             num_holes: GAME_DEFAULT_NUM_HOLES,
-            moles: init_moles(GAME_DEFAULT_NUM_MOLES),
+            moles: init_moles(GAME_DEFAULT_NUM_MOLES, &config),
+            config,
             mole_names: read_mole_names(MOLE_NAME_FILE),
             holes: init_holes(GAME_DEFAULT_NUM_HOLES),
             render_tx: game_tx,
+            event_tx,
+            layout_rx,
             shutdown_tx: quit_tx,
             panel_update_buffer: vec![],
+            event_buffer: vec![],
         }
     }
 
@@ -78,6 +97,7 @@ impl Game {
         );
         self.name_and_assign_moles();
         self.queue_board_update();
+        self.event_buffer.push(GameEvent::LevelStarted { level: 1 });
     }
 
     pub async fn run(mut self) -> Result<(), io::Error> {
@@ -97,6 +117,7 @@ impl Game {
                 _ = interval.tick() => {
                     self.update_moles(Instant::now());
                     self.update_game_display().await?;
+                    self.send_events().await;
                 }
                 maybe_event = events.next() => {
                     match maybe_event {
@@ -119,6 +140,16 @@ impl Game {
         Ok(())
     }
 
+    // tell the Journal what's happened since the last tick
+    async fn send_events(&mut self) {
+        for event in self.event_buffer.drain(..) {
+            // the game is still playable without a Journal
+            if let Err(e) = self.event_tx.send(event).await {
+                tracing::warn!("Journal is gone, dropped {:?}", e.0);
+            }
+        }
+    }
+
     // handle keypresses & any other events (from ratatui example code)
     fn handle_event(&mut self, event: Event) {
         match event {
@@ -127,9 +158,27 @@ impl Game {
             Event::Key(key_event) if key_event.kind == KeyEventKind::Press => {
                 self.handle_key_event(key_event)
             }
+            Event::Mouse(mouse_event) => self.handle_mouse_event(mouse_event),
             Event::Resize(..) => self.panel_update_buffer.push(RenderMessage::Resize),
             _ => {}
         };
+    }
+
+    // for now a click only reports what's under it
+    fn handle_mouse_event(&mut self, mouse_event: MouseEvent) {
+        if mouse_event.kind == MouseEventKind::Down(MouseButton::Left) {
+            let position = Position::new(mouse_event.column, mouse_event.row);
+            match self.mole_at(position) {
+                Some(index) => tracing::info!("Clicked on {}'s hole", self.moles[index].name),
+                None => tracing::info!("Clicked at {position}, not on a hole"),
+            }
+        }
+    }
+
+    // index of the mole whose hole is at a screen position, whether or not the mole is showing
+    fn mole_at(&self, position: Position) -> Option<usize> {
+        let hole = self.layout_rx.borrow().hole_at(position)?;
+        self.moles.iter().position(|mole| mole.hole_index == hole)
     }
 
     // handle keypresses (from ratatui example code)
@@ -186,7 +235,7 @@ impl Game {
 
     // replace all moles & holes to match the current counts
     fn rebuild_board(&mut self) {
-        self.moles = init_moles(self.num_moles);
+        self.moles = init_moles(self.num_moles, &self.config);
         self.holes = init_holes(self.num_holes);
         self.name_and_assign_moles();
         self.queue_board_update();
@@ -278,10 +327,10 @@ impl Game {
     }
 }
 
-// generate moles with default values
-fn init_moles(num_moles: u64) -> Vec<Mole> {
+// generate moles as set up in the config
+fn init_moles(num_moles: u64, config: &GameConfig) -> Vec<Mole> {
     tracing::info!("Generating {} moles", num_moles);
-    (0..num_moles).map(|_| Mole::new()).collect()
+    (0..num_moles).map(|_| Mole::new(config)).collect()
 }
 
 // generate holes
@@ -332,12 +381,21 @@ fn read_mole_names(filename: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::layout::Rect;
     use std::collections::HashSet;
 
     fn new_game() -> Game {
         let (render_tx, _) = mpsc::channel(1);
+        let (event_tx, _) = mpsc::channel(1);
+        let (_, layout_rx) = watch::channel(BoardLayout::default());
         let (shutdown_tx, _) = watch::channel(false);
-        let mut game = Game::new(render_tx, shutdown_tx);
+        let mut game = Game::new(
+            GameConfig::default(),
+            render_tx,
+            event_tx,
+            layout_rx,
+            shutdown_tx,
+        );
         game.init();
         game
     }
@@ -506,6 +564,48 @@ mod tests {
             game.panel_update_buffer.last(),
             Some(RenderMessage::Resize)
         ));
+    }
+
+    #[test]
+    fn finds_the_mole_whose_hole_is_at_a_screen_position() {
+        let mut game = new_game();
+        let holes = (0..8).map(|i| Rect::new(i * 10, 0, 5, 3)).collect();
+        let (_layout_tx, layout_rx) = watch::channel(BoardLayout { holes });
+        game.layout_rx = layout_rx;
+
+        let mole = game.mole_at((32, 1).into()).unwrap();
+
+        assert_eq!(game.moles[mole].hole_index, 3);
+        assert_eq!(game.mole_at((36, 1).into()), None, "between holes");
+    }
+
+    #[test]
+    fn a_position_in_a_hole_that_was_just_removed_finds_no_mole() {
+        let mut game = new_game();
+        let holes = (0..8).map(|i| Rect::new(i * 10, 0, 5, 3)).collect();
+        let (_layout_tx, layout_rx) = watch::channel(BoardLayout { holes });
+        game.layout_rx = layout_rx;
+
+        press(&mut game, '[');
+
+        assert_eq!(game.mole_at((72, 1).into()), None);
+    }
+
+    #[tokio::test]
+    async fn queued_events_are_sent_in_order() {
+        let mut game = new_game();
+        let (event_tx, mut event_rx) = mpsc::channel(2);
+        game.event_tx = event_tx;
+        game.event_buffer.push(GameEvent::Missed);
+
+        game.send_events().await;
+
+        assert_eq!(
+            event_rx.recv().await,
+            Some(GameEvent::LevelStarted { level: 1 })
+        );
+        assert_eq!(event_rx.recv().await, Some(GameEvent::Missed));
+        assert!(game.event_buffer.is_empty());
     }
 
     #[test]

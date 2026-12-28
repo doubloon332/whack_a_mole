@@ -1,6 +1,6 @@
 // GameDisplay - Owned by Renderer; takes a BoardSnapshot and draws it as text art
 
-use crate::message_format::BoardSnapshot;
+use crate::message_format::{BoardLayout, BoardSnapshot};
 use ratatui::{Frame, buffer::Buffer, layout::Rect, style::Color};
 
 const GRASS: Color = Color::Indexed(82);
@@ -208,10 +208,12 @@ impl GameDisplay {
         Self
     }
 
-    pub fn render(&self, frame: &mut Frame, area: Rect, snapshot: &BoardSnapshot) {
+    // draw the board, returning where each hole ended up
+    pub fn render(&self, frame: &mut Frame, area: Rect, snapshot: &BoardSnapshot) -> BoardLayout {
+        let mut layout = BoardLayout::default();
         let area = area.intersection(frame.area());
         if area.is_empty() {
-            return;
+            return layout;
         }
         let (columns, rows) = board_size(snapshot);
         let art = HoleArt::for_space(area.width / columns, area.height / rows);
@@ -238,7 +240,11 @@ impl GameDisplay {
                 }
             }
             art.draw(buf, x, opening, art.visible_lines(hole.mole_height));
+            layout
+                .holes
+                .push(Rect::new(x - radius, top, art.width(), art.height()));
         }
+        layout
     }
 }
 
@@ -253,6 +259,7 @@ fn board_size(snapshot: &BoardSnapshot) -> (u16, u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::GameConfig;
     use crate::game::{GAME_TICK_DURATION_IN_MILLIS, MAX_HOLES, MIN_HOLES, init_holes};
     use crate::message_format::HoleSnapshot;
     use crate::mole::{Mole, MoleStage};
@@ -279,7 +286,9 @@ mod tests {
     fn draw(panel: Rect, snapshot: &BoardSnapshot) -> Vec<String> {
         let mut terminal = Terminal::new(TestBackend::new(panel.width, panel.height)).unwrap();
         terminal
-            .draw(|frame| GameDisplay::new().render(frame, panel, snapshot))
+            .draw(|frame| {
+                GameDisplay::new().render(frame, panel, snapshot);
+            })
             .unwrap();
         let text = terminal.backend().to_string();
         text.lines()
@@ -324,7 +333,9 @@ mod tests {
     fn large_garden_has_colored_moles_and_continuous_grass() {
         let mut terminal = Terminal::new(TestBackend::new(70, 25)).unwrap();
         terminal
-            .draw(|frame| GameDisplay::new().render(frame, frame.area(), &board(8, |_| 1.0)))
+            .draw(|frame| {
+                GameDisplay::new().render(frame, frame.area(), &board(8, |_| 1.0));
+            })
             .unwrap();
         let buf = terminal.backend().buffer();
         assert_eq!(buf[(11, 3)].fg, FACE);
@@ -397,7 +408,7 @@ mod tests {
             for before in [MoleStage::Down, MoleStage::Up] {
                 let mut mole = Mole {
                     stage: before,
-                    ..Mole::new()
+                    ..Mole::new(&GameConfig::default())
                 };
                 mole.update(mole.stage_ends_at);
                 let (start, end) = (mole.stage_started_at, mole.stage_ends_at);
@@ -467,6 +478,34 @@ mod tests {
 
             let raised = draw(GARDEN, &board(num_holes, |_| 1.0));
             assert_eq!(count(&raised, &['^', 'M', '●']), num_holes);
+        }
+    }
+
+    #[test]
+    fn each_mole_is_drawn_inside_the_area_reported_for_its_hole() {
+        let draw_cells = |snapshot: &BoardSnapshot| {
+            let mut terminal =
+                Terminal::new(TestBackend::new(GARDEN.width, GARDEN.height)).unwrap();
+            let mut layout = BoardLayout::default();
+            terminal
+                .draw(|frame| layout = GameDisplay::new().render(frame, GARDEN, snapshot))
+                .unwrap();
+            (layout, terminal.backend().buffer().clone())
+        };
+
+        for num_holes in MIN_HOLES..=MAX_HOLES {
+            let (_, empty) = draw_cells(&board(num_holes, |_| 0.0));
+            for raised in 0..num_holes as usize {
+                let snapshot = board(num_holes, |i| if i == raised { 1.0 } else { 0.0 });
+
+                let (layout, drawn) = draw_cells(&snapshot);
+
+                let changes = empty.diff(&drawn);
+                assert!(!changes.is_empty());
+                for (x, y, _) in changes {
+                    assert_eq!(layout.hole_at((x, y).into()), Some(raised));
+                }
+            }
         }
     }
 
