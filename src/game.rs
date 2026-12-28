@@ -136,14 +136,13 @@ impl Game {
                         self.num_moles - 1
                     );
                     self.num_moles -= 1;
-                    self.init();
                     tracing::info!(
                         "Decreasing number of holes from {} to {}",
                         self.num_holes,
                         self.num_holes - 1
                     );
                     self.num_holes -= 1;
-                    self.init();
+                    self.rebuild_board();
                 } else {
                     tracing::info!(
                         "Tried to decrease number of moles but already at {} minimum!",
@@ -159,24 +158,29 @@ impl Game {
                         self.num_moles + 1
                     );
                     self.num_moles += 1;
-                    self.moles = init_moles(self.num_moles);
                     tracing::info!(
                         "Increasing number of holes from {} to {}",
                         self.num_holes,
                         self.num_holes + 1
                     );
                     self.num_holes += 1;
-                    self.holes = init_holes(self.num_holes);
+                    self.rebuild_board();
                 } else {
                     tracing::info!(
                         "Tried to increase number of moles but already at {} maximun!",
                         MAX_MOLES
                     )
                 }
-                self.name_and_assign_moles();
             }
             _ => {}
         }
+    }
+
+    // replace all moles & holes to match the current counts
+    fn rebuild_board(&mut self) {
+        self.moles = init_moles(self.num_moles);
+        self.holes = init_holes(self.num_holes);
+        self.name_and_assign_moles();
     }
 
     // give each mole a name and put it in a hole
@@ -220,7 +224,7 @@ impl Game {
         self.mole_names.remove(index);
         if self.mole_names.len() == 0 {
             tracing::info!("Ran out of mole names, reloading from {}", MOLE_NAME_FILE);
-            read_mole_names(MOLE_NAME_FILE);
+            self.mole_names = read_mole_names(MOLE_NAME_FILE);
         };
 
         name
@@ -281,4 +285,81 @@ fn read_mole_names(filename: &str) -> Vec<String> {
     buf.lines()
         .map(|l| l.expect("Couldn't parse line"))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn new_game() -> Game {
+        let (render_tx, _) = mpsc::channel(1);
+        let (shutdown_tx, _) = watch::channel(false);
+        let mut game = Game::new(render_tx, shutdown_tx);
+        game.init();
+        game
+    }
+
+    fn press(game: &mut Game, key: char) {
+        game.handle_key_event(KeyCode::Char(key).into());
+    }
+
+    fn assert_each_mole_has_its_own_hole(game: &Game) {
+        let used: HashSet<usize> = game.moles.iter().map(|m| m.hole_index).collect();
+        assert_eq!(used.len(), game.moles.len());
+        assert!(used.iter().all(|&i| game.holes[i].occupied));
+    }
+
+    #[test]
+    fn mole_names_reload_when_exhausted() {
+        let mut game = new_game();
+        game.mole_names = vec![String::from("Last")];
+
+        assert_eq!(game.get_mole_name(), "Last");
+
+        assert!(!game.mole_names.is_empty());
+    }
+
+    #[test]
+    fn left_bracket_removes_a_mole_and_a_hole() {
+        let mut game = new_game();
+
+        press(&mut game, '[');
+
+        assert_eq!(game.moles.len(), 7);
+        assert_eq!(game.holes.len(), 7);
+        assert_each_mole_has_its_own_hole(&game);
+    }
+
+    #[test]
+    fn left_bracket_names_each_mole_once() {
+        let mut game = new_game();
+        let names_before = game.mole_names.len();
+
+        press(&mut game, '[');
+
+        assert_eq!(names_before - game.mole_names.len(), game.moles.len());
+    }
+
+    #[test]
+    fn right_bracket_adds_a_mole_and_a_hole() {
+        let mut game = new_game();
+
+        press(&mut game, ']');
+
+        assert_eq!(game.moles.len(), 9);
+        assert_eq!(game.holes.len(), 9);
+        assert_each_mole_has_its_own_hole(&game);
+    }
+
+    #[test]
+    fn right_bracket_at_maximum_leaves_moles_alone() {
+        let mut game = new_game();
+        game.num_moles = MAX_MOLES;
+        let names_before = game.mole_names.len();
+
+        press(&mut game, ']');
+
+        assert_eq!(game.mole_names.len(), names_before);
+    }
 }
