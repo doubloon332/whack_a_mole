@@ -2,6 +2,7 @@
   "permissions": {
     "allow": [
       "Edit(/src/**)",
+      "Bash(grep *)",
       "Bash(cargo fmt --check)",
       "Bash(cargo test)",
       "Bash(cargo test *)",

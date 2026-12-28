@@ -21,6 +21,7 @@ between tasks with locks.
 - `mole.rs`: one mole's stages and timing. The Game passes in the time; moles never read the clock
   after they're created.
 - `journal.rs`: turns game events into Journal text. `PanelKind::Status` is the Journal panel.
+- `thoughts.rs`: what's on Bob the gardener's mind, how far gone he is, and the settings for both.
 - `renderer.rs`: panels and the terminal. Draws only when there's something new.
 - `game_display.rs`: draws the garden. The only code that knows where holes are on screen.
 - `config.rs`: HP, damage, escapes and mole timings. Don't hard-code these anywhere else. The
@@ -43,5 +44,7 @@ The Renderer must never wait on Game or Journal, or the bounded channels could d
 - Test behaviour, including the drawn output, using ratatui's `TestBackend`.
 - Pass times in rather than sleeping.
 - `cargo test` and `cargo fmt --check` must pass. Don't add new `cargo clippy` warnings.
+- Run each cargo command on its own, without pipes, redirection or other commands joined on. The
+  plain forms are pre-approved; anything else stops to ask the user.
 - The garden must work on an 80x24 terminal with 5 to 25 holes.
 - Don't commit `logs/` or `target/`.
