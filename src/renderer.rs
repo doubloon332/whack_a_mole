@@ -57,7 +57,7 @@ impl Default for Screen {
                 Panel {
                     panel_kind: PanelKind::Game,
                     title: String::from("Garden"),
-                    content: PanelContent::Board(BoardSnapshot { holes: vec![] }),
+                    content: PanelContent::Board(BoardSnapshot::default()),
                     border_color: Color::Green,
                 },
                 Panel {
@@ -285,10 +285,21 @@ fn render(frame: &mut Frame, screen: &Screen) -> BoardLayout {
             }
             PanelContent::Board(snapshot) => {
                 // draw borders & title
+                let mut title = format!(
+                    "{} | Score {} | Escaped {}/{}",
+                    panel.title, snapshot.score, snapshot.escapes, snapshot.max_escapes
+                );
+                // shorten it on narrow terminals so the numbers aren't cut off
+                if title.len() + 2 > usize::from(area.width) {
+                    title = format!(
+                        "{} S {} E {}/{}",
+                        panel.title, snapshot.score, snapshot.escapes, snapshot.max_escapes
+                    );
+                }
                 let border = Block::new()
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(panel.border_color))
-                    .title(panel.title.as_str())
+                    .title(title)
                     .border_type(BorderType::Rounded);
                 let board_area = border.inner(area);
                 frame.render_widget(border, area);
@@ -323,6 +334,34 @@ mod tests {
     }
 
     #[test]
+    fn garden_title_fits_the_smallest_supported_screen() {
+        let mut screen = Screen::new();
+        screen.panel_mut(PanelKind::Game).unwrap().content = PanelContent::Board(BoardSnapshot {
+            score: 300,
+            escapes: 2,
+            max_escapes: 17,
+            ..BoardSnapshot::default()
+        });
+        let title: String = draw_lines(&screen)[0].chars().take(48).collect();
+        assert!(title.contains("Garden | Score 300 | Escaped 2/17"));
+    }
+
+    #[test]
+    fn large_counters_still_fit_between_the_garden_corners() {
+        let mut screen = Screen::new();
+        screen.panel_mut(PanelKind::Game).unwrap().content = PanelContent::Board(BoardSnapshot {
+            score: u32::MAX,
+            escapes: u32::MAX,
+            max_escapes: u32::MAX,
+            ..BoardSnapshot::default()
+        });
+        let title: String = draw_lines(&screen)[0].chars().take(48).collect();
+        assert!(title.contains("Garden"));
+        assert_eq!(title.matches(&u32::MAX.to_string()).count(), 3);
+        assert!(title.ends_with('╮'));
+    }
+
+    #[test]
     fn controls_banner_is_on_the_bottom_line_below_the_panels() {
         let mut terminal = Terminal::new(TestBackend::new(80, 21)).unwrap();
 
@@ -350,8 +389,10 @@ mod tests {
             pos_y: 0,
             mole_height: 0.0,
         };
-        screen.panel_mut(PanelKind::Game).unwrap().content =
-            PanelContent::Board(BoardSnapshot { holes: vec![hole] });
+        screen.panel_mut(PanelKind::Game).unwrap().content = PanelContent::Board(BoardSnapshot {
+            holes: vec![hole],
+            ..BoardSnapshot::default()
+        });
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         let mut layout = BoardLayout::default();
 
@@ -374,8 +415,10 @@ mod tests {
         };
         let empty = draw_lines(&screen);
 
-        screen.panel_mut(PanelKind::Game).unwrap().content =
-            PanelContent::Board(BoardSnapshot { holes: vec![hole] });
+        screen.panel_mut(PanelKind::Game).unwrap().content = PanelContent::Board(BoardSnapshot {
+            holes: vec![hole],
+            ..BoardSnapshot::default()
+        });
         let drawn = draw_lines(&screen);
 
         // the Garden panel is 48x16 on an 80x24 terminal

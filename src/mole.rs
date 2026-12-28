@@ -33,9 +33,18 @@ pub struct Mole {
     pub pos_y: u32,
 }
 
+// what happened to a mole during an update
+pub struct MoleUpdate {
+    pub height_changed: bool,
+    pub escapes: u32,
+}
+
 impl Mole {
     pub fn new(config: &GameConfig) -> Self {
-        let now = Instant::now();
+        Self::new_at(config, Instant::now())
+    }
+
+    fn new_at(config: &GameConfig, now: Instant) -> Self {
         let timings = config.mole_timings.clone();
         Self {
             name: String::from(MOLE_DEFAULT_NAME),
@@ -51,14 +60,31 @@ impl Mole {
         }
     }
 
-    // move on through any stages that have ended; returns whether the mole's height changed
-    pub fn update(&mut self, now: Instant) -> bool {
+    // swap a whacked mole for a new one, which starts underground in the same hole
+    pub fn replace_whacked(&mut self, config: &GameConfig, name: String, now: Instant) {
+        *self = Self {
+            name,
+            hole_index: self.hole_index,
+            ..Self::new_at(config, now)
+        };
+    }
+
+    // move on through any stages that have ended, counting each time the mole got away
+    pub fn update(&mut self, now: Instant) -> MoleUpdate {
+        // a late tick can skip whole cycles, even ending at the same height
+        let mut escapes = 0;
         while now >= self.stage_ends_at {
+            if self.stage == MoleStage::Sinking {
+                escapes += 1;
+            }
             self.start_next_stage();
         }
         let old_height = self.height;
         self.height = self.height_at(now);
-        self.height != old_height
+        MoleUpdate {
+            height_changed: self.height != old_height,
+            escapes,
+        }
     }
 
     // the next stage starts when the last one was due to end, so late updates don't cause drift
@@ -199,10 +225,19 @@ mod tests {
         let mut mole = mole_after(MoleStage::Down);
         let start = mole.stage_started_at;
 
-        assert!(!mole.update(start), "just started rising");
-        assert!(mole.update(start + mole.timings.rise / 2), "partly up");
-        assert!(mole.update(start + mole.timings.rise), "fully up");
-        assert!(!mole.update(mole.stage_ends_at - TINY_TIME), "still up");
+        assert!(!mole.update(start).height_changed, "just started rising");
+        assert!(
+            mole.update(start + mole.timings.rise / 2).height_changed,
+            "partly up"
+        );
+        assert!(
+            mole.update(start + mole.timings.rise).height_changed,
+            "fully up"
+        );
+        assert!(
+            !mole.update(mole.stage_ends_at - TINY_TIME).height_changed,
+            "still up"
+        );
     }
 
     #[test]

@@ -279,7 +279,10 @@ mod tests {
                 mole_height: mole_height(i),
             })
             .collect();
-        BoardSnapshot { holes }
+        BoardSnapshot {
+            holes,
+            ..BoardSnapshot::default()
+        }
     }
 
     // draw a board filling a panel, returning one string per line

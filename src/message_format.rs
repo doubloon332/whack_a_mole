@@ -58,10 +58,13 @@ pub enum PanelContent {
     Board(BoardSnapshot),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 // game board updates from Game -> Renderer
 pub struct BoardSnapshot {
     pub holes: Vec<HoleSnapshot>,
+    pub score: u32,
+    pub escapes: u32,
+    pub max_escapes: u32,
 }
 
 #[derive(Debug, Clone)]
