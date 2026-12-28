@@ -120,8 +120,8 @@ fn describe(event: &GameEvent) -> Option<String> {
         GameEvent::LevelStarted { level } => format!("Level {level}"),
         GameEvent::MoleHit { name, damage, .. } => format!("{name} hit for {damage} damage!"),
         GameEvent::MoleWhacked { name } => format!("{name} whacked!"),
-        GameEvent::MoleEscaped { name } => format!("{name} got away!"),
-        GameEvent::Missed => return None, // too many of these, they drown out the rest
+        // too many of these, they drown out the rest
+        GameEvent::MoleEscaped { .. } | GameEvent::Missed => return None,
         GameEvent::Won => String::from("You win!"),
         GameEvent::Lost => String::from("You lose!"),
     };
@@ -153,10 +153,13 @@ mod tests {
     }
 
     #[test]
-    fn misses_are_not_written_up() {
-        let entries = new_journal().write_up(&GameEvent::Missed, Instant::now());
+    fn misses_and_escapes_are_not_written_up() {
+        let name = String::from("Gerald");
+        for event in [GameEvent::Missed, GameEvent::MoleEscaped { name }] {
+            let entries = new_journal().write_up(&event, Instant::now());
 
-        assert_eq!(entries, []);
+            assert_eq!(entries, [], "{event:?}");
+        }
     }
 
     #[test]
@@ -173,7 +176,6 @@ mod tests {
                 "Gerald hit for 50 damage!",
             ),
             (GameEvent::MoleWhacked { name: name() }, "Gerald whacked!"),
-            (GameEvent::MoleEscaped { name: name() }, "Gerald got away!"),
             (GameEvent::Won, "You win!"),
         ] {
             let entries = new_journal().write_up(&event, Instant::now());
