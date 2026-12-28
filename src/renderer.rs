@@ -6,7 +6,7 @@ use crate::message_format::{
 };
 
 use tokio::sync::{mpsc, watch};
-use tokio::time;
+use tokio::time::{self, MissedTickBehavior};
 
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Style};
@@ -126,31 +126,32 @@ impl Renderer {
     // get updates from Game channel & apply to display
     async fn recv_panel_updates(&mut self) -> std::io::Result<()> {
         let mut interval = time::interval(Duration::from_millis(self.tick_duration));
+        // ticks are skipped while there's nothing to draw, so don't try to catch up on them
+        interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut needs_draw = false;
 
         tracing::info!(
             "Entered Renderer::recv_panel_updates() with tick interval {}ms",
             self.tick_duration
         );
 
-        // redraw every tick, wait on messages received or shutdown signal
+        // wait on messages or shutdown signal, drawing at most once per tick & only after a message
         loop {
             tokio::select! {
-                _ = interval.tick() => self.draw()?,
+                _ = interval.tick(), if needs_draw => {
+                    self.draw()?;
+                    needs_draw = false;
+                }
                 _ = self.shutdown_rx.changed() => break,
-                Some(msg) = self.render_rx.recv() => { self.apply(msg) }
-                Some(msg) = self.trace_rx.recv() => { self.apply(msg) }
+                Some(msg) = self.render_rx.recv() => {
+                    self.apply(msg);
+                    needs_draw = true;
+                }
+                Some(msg) = self.trace_rx.recv() => {
+                    self.apply(msg);
+                    needs_draw = true;
+                }
             }
-
-            // drain everything else in both queues
-            while let Ok(msg) = self.render_rx.try_recv() {
-                self.apply(msg);
-            }
-            while let Ok(msg) = self.trace_rx.try_recv() {
-                self.apply(msg);
-            }
-
-            // draw screen
-            self.draw()?;
         }
         Ok(())
     }
@@ -158,6 +159,7 @@ impl Renderer {
     // apply the contents of a message to the screen (but don't draw)
     fn apply(&mut self, msg: RenderMessage) {
         match msg {
+            RenderMessage::Resize => {} // drawing always uses the current size
             RenderMessage::Panel(update) => {
                 if let Some(panel) = self.screen.panel_mut(update.target) {
                     match update.op {

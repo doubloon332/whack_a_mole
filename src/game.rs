@@ -127,6 +127,7 @@ impl Game {
             Event::Key(key_event) if key_event.kind == KeyEventKind::Press => {
                 self.handle_key_event(key_event)
             }
+            Event::Resize(..) => self.panel_update_buffer.push(RenderMessage::Resize),
             _ => {}
         };
     }
@@ -493,6 +494,18 @@ mod tests {
         game.update_moles(now);
 
         assert!(game.panel_update_buffer.is_empty());
+    }
+
+    #[test]
+    fn terminal_resize_is_passed_on_to_the_renderer() {
+        let mut game = new_game();
+
+        game.handle_event(Event::Resize(80, 24));
+
+        assert!(matches!(
+            game.panel_update_buffer.last(),
+            Some(RenderMessage::Resize)
+        ));
     }
 
     #[test]

@@ -4,6 +4,7 @@
 // message to be passed between Game & Renderer
 pub enum RenderMessage {
     Panel(PanelUpdate),
+    Resize, // the terminal changed size, so the screen needs a redraw
 }
 
 // what panel to update & with what - used with RenderMessage
