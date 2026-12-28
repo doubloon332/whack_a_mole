@@ -1,0 +1,18 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(cargo fmt --check)",
+      "Bash(cargo test)",
+      "Bash(cargo test *)",
+      "Bash(cargo build)",
+      "Bash(cargo build *)",
+      "Bash(cargo clippy)",
+      "Bash(cargo clippy *)",
+      "Bash(/Applications/Orca.app/Contents/Resources/bin/orca agent list *)",
+      "Bash(/Applications/Orca.app/Contents/Resources/bin/orca agent read *)",
+      "Bash(/Applications/Orca.app/Contents/Resources/bin/orca worktree ps *)",
+      "Bash(/Applications/Orca.app/Contents/Resources/bin/orca terminal list *)",
+      "Bash(/Applications/Orca.app/Contents/Resources/bin/orca skills get *)"
+    ]
+  }
+}
