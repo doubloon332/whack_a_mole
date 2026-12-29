@@ -276,21 +276,23 @@ mod tests {
 
     #[tokio::test]
     async fn every_game_is_reported_once_and_the_same_seeds_always_go_the_same() {
-        let fixtures = vec![short_game(1), short_game(2)];
+        let fixtures = vec![short_game(1), short_game(2), short_game(3)];
         let mut expected = vec![];
         for fixture in &fixtures {
-            expected.push(Finding::Game(play(*fixture).await));
+            let finding = Finding::Game(play(*fixture).await);
+            // or it wouldn't show if one was played twice & another left out
+            assert!(!expected.contains(&finding), "{finding:?}");
+            expected.push(finding);
         }
         let (finding_tx, mut finding_rx) = mpsc::channel(10);
 
         play_all(fixtures, finding_tx).await;
 
-        let mut findings = vec![];
-        while let Some(finding) = finding_rx.recv().await {
-            findings.push(finding);
-        }
-        assert_eq!(findings.len(), expected.len());
         // in whatever order they finished
-        assert!(expected.iter().all(|finding| findings.contains(finding)));
+        while let Some(finding) = finding_rx.recv().await {
+            let same = expected.iter().position(|other| *other == finding);
+            expected.remove(same.unwrap_or_else(|| panic!("{finding:?} isn't in {expected:?}")));
+        }
+        assert_eq!(expected, []);
     }
 }

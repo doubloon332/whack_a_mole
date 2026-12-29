@@ -151,7 +151,6 @@ impl Person {
             press_key_at: None,
         };
         person.form = person.around_one(FORM_SPREAD);
-        person.next_lapse_at = person.time_until_lapse();
         person
     }
 
@@ -164,17 +163,30 @@ impl Person {
         self.press_key_at = None;
 
         let now = table.elapsed();
-        self.look(table);
-        let is_distracted = self.is_distracted(now);
-        if !is_distracted {
-            self.notice(now);
+        if self.spots.is_empty() {
+            self.start_level(table);
         }
+        if now >= self.next_lapse_at {
+            self.lose_focus(now);
+        }
+        self.look(table);
+        self.notice(now);
         // a movement that's already under way doesn't need their attention
         self.move_hand(table);
+        let is_distracted = now < self.distracted_until;
         let is_busy = self.movement.is_some() || self.waiting_for.is_some();
-        if !is_distracted && !is_busy && now >= self.can_click_at {
+        if !is_distracted && !is_busy {
             self.whack_something(table);
         }
+    }
+
+    // a new level gets their full attention, whatever they were thinking about while the card was up
+    fn start_level(&mut self, table: &Table) {
+        let board = table.board();
+        self.config = GameConfig::for_level(self.difficulty, board.level);
+        self.spots = vec![Spot::default(); board.holes.len()];
+        self.distracted_until = table.elapsed();
+        self.next_lapse_at = self.distracted_until + self.time_until_lapse();
     }
 
     fn read_card(&mut self, card: Overlay, table: &mut Table) {
@@ -210,10 +222,6 @@ impl Person {
     // take in anything new on screen, though it takes a while longer to notice it
     fn look(&mut self, table: &Table) {
         let (now, board, layout) = (table.elapsed(), table.board(), table.layout());
-        if self.spots.len() != board.holes.len() {
-            self.config = GameConfig::for_level(self.difficulty, board.level);
-            self.spots = vec![Spot::default(); board.holes.len()];
-        }
         for (i, (hole, &area)) in board.holes.iter().zip(&layout.holes).enumerate() {
             let is_whacked = matches!(hole.mole_look, MoleLook::Whacked { .. });
             let can_whack = lines_showing(hole.mole_height, area) > 0 && !is_whacked;
@@ -241,7 +249,8 @@ impl Person {
             self.spots.iter().enumerate().filter(known).count()
         };
         let reaction = self.traits.reaction_ms + self.traits.crowding_ms * others as f64;
-        let noticed_at = now + self.vary(reaction).max(from_ms(FASTEST_REACTION_MS));
+        let starts_at = now.max(self.distracted_until); // it has to wait until they're looking
+        let noticed_at = starts_at + self.vary(reaction).max(from_ms(FASTEST_REACTION_MS));
         // things at the same hole are noticed in the order they happened
         let unnoticed = &mut self.spots[hole].unnoticed;
         let last = unnoticed.back().map_or(noticed_at, |last| last.noticed_at);
@@ -254,12 +263,14 @@ impl Person {
 
     // ---- Mind ----
 
-    fn is_distracted(&mut self, now: Duration) -> bool {
-        if now >= self.next_lapse_at {
-            self.distracted_until = now + self.vary(self.traits.lapse_ms);
-            self.next_lapse_at = self.distracted_until + self.time_until_lapse();
+    // stop taking anything in for a while, including whatever they'd only half noticed
+    fn lose_focus(&mut self, now: Duration) {
+        let lapse = self.vary(self.traits.lapse_ms);
+        self.distracted_until = now + lapse;
+        self.next_lapse_at = self.distracted_until + self.time_until_lapse();
+        for sight in self.spots.iter_mut().flat_map(|s| &mut s.unnoticed) {
+            sight.noticed_at += lapse;
         }
-        now < self.distracted_until
     }
 
     // lapses come at random, so the times between them vary a lot
@@ -359,7 +370,7 @@ impl Person {
         table.move_mouse(self.hand.cell());
         if self.spots[hole].mole.is_none() {
             self.movement = None; // it's gone, so there's no point carrying on
-        } else if progress == 1.0 {
+        } else if progress == 1.0 && now >= self.can_click_at {
             self.movement = None;
             self.over_mole = Some(hole);
             self.click(hole, table);
@@ -377,9 +388,12 @@ impl Person {
             return;
         };
         if self.over_mole == Some(hole) {
-            self.click(hole, table);
+            if now >= self.can_click_at {
+                self.click(hole, table);
+            }
             return;
         }
+        // there's no need to wait before setting off, as the finger can recover on the way
         let aim = self.aim_at(holes[hole]);
         let to = Point {
             x: aim
@@ -499,19 +513,25 @@ mod tests {
         Person::new(traits, DIFFICULTY, SmallRng::seed_from_u64(1))
     }
 
-    // a click on a hole
+    // a click meant for a hole, wherever it landed
     #[derive(Debug)]
     struct Click {
         at: Duration,
         hole: usize,
+        position: Position,
+        up: Vec<bool>, // which holes had a mole to whack, in view, at the time
         shown_at: Option<Duration>, // when a mole last came into view there
         hit: bool,
+        whacked: bool,
     }
 
     #[derive(Debug, Default)]
     struct Session {
         clicks: Vec<Click>,
+        sightings: Vec<(Duration, Duration)>, // when each mole came into view & was noticed
+        lapses: Vec<(Duration, Duration)>,    // when each started & ended
         events: Vec<GameEvent>,
+        levels: Vec<Duration>,           // when each started
         cards: Vec<(Overlay, Duration)>, // and how long each was up
     }
 
@@ -519,6 +539,33 @@ mod tests {
         fn whacks(&self) -> usize {
             let is_whack = |event: &&GameEvent| matches!(event, GameEvent::MoleWhacked { .. });
             self.events.iter().filter(is_whack).count()
+        }
+
+        // the first click meant for each mole
+        fn first_clicks(&self) -> Vec<&Click> {
+            let mut first: Vec<&Click> = vec![];
+            for click in &self.clicks {
+                let mole = |click: &Click| (click.hole, click.shown_at);
+                if !first.iter().any(|other| mole(other) == mole(click)) {
+                    first.push(click);
+                }
+            }
+            first
+        }
+
+        // each click & the next, if they're part of the same level
+        fn pairs(&self) -> impl Iterator<Item = (&Click, &Click)> {
+            let pairs = self.clicks.windows(2).map(|pair| (&pair[0], &pair[1]));
+            pairs.filter(|(a, b)| !self.levels.iter().any(|level| (a.at..b.at).contains(level)))
+        }
+
+        // how much of the time between two moments they were paying attention for
+        fn attention(&self, from: Duration, to: Duration) -> Duration {
+            let lost = self.lapses.iter().map(|&(start, end)| {
+                let (start, end) = (start.max(from), end.min(to));
+                end.saturating_sub(start)
+            });
+            to - from - lost.sum::<Duration>()
         }
     }
 
@@ -528,41 +575,59 @@ mod tests {
         let mut person = person(traits);
         let mut session = Session::default();
         let mut shown_at: Vec<Option<Duration>> = vec![];
-        let mut was_showing: Vec<bool> = vec![];
+        let mut up: Vec<bool> = vec![];
         let mut card: Option<(Overlay, Duration)> = None;
         while table.elapsed() < Duration::from_secs(seconds) {
+            let now = table.elapsed();
+            let was_distracted = now < person.distracted_until;
             person.play(&mut table);
+            if !was_distracted && now < person.distracted_until {
+                session.lapses.push((now, person.distracted_until));
+            }
+            for (spot, shown_at) in person.spots.iter().zip(&shown_at) {
+                if spot.mole.as_ref().is_some_and(|mole| mole.seen_at == now) {
+                    let shown_at = shown_at.expect("only moles that have been in view");
+                    session.sightings.push((shown_at, now));
+                }
+            }
+            let hole = person.spots.iter().position(|spot| spot.clicked_at == now);
+            let position = person.hand.cell();
             let events = table.tick().await;
+            if let Some(hole) = hole {
+                let hit = |event: &GameEvent| matches!(event, GameEvent::MoleHit { .. });
+                let whacked = |event: &GameEvent| matches!(event, GameEvent::MoleWhacked { .. });
+                session.clicks.push(Click {
+                    at: now,
+                    hole,
+                    position,
+                    up: up.clone(),
+                    shown_at: shown_at[hole],
+                    hit: events.iter().any(hit),
+                    whacked: events.iter().any(whacked),
+                });
+            }
+
             let now = table.elapsed();
             if table.overlay() != card.map(|(overlay, _)| overlay) {
                 if let Some((overlay, since)) = card {
                     session.cards.push((overlay, now - since));
                 }
                 card = table.overlay().map(|overlay| (overlay, now));
+                if card.is_none() {
+                    session.levels.push(now);
+                }
             }
 
             let (board, layout) = (table.board(), table.layout());
-            for event in &events {
-                let hit = matches!(event, GameEvent::MoleHit { .. });
-                if let (true, Some(whacker)) = (hit || *event == GameEvent::Missed, &board.whacker)
-                {
-                    let hole = layout.hole_at(whacker.target).expect("events are on holes");
-                    session.clicks.push(Click {
-                        at: now,
-                        hole,
-                        shown_at: shown_at[hole],
-                        hit,
-                    });
-                }
-            }
             shown_at.resize(board.holes.len(), None);
-            was_showing.resize(board.holes.len(), false);
+            up.resize(board.holes.len(), false);
             for (i, hole) in board.holes.iter().enumerate() {
-                let showing = lines_showing(hole.mole_height, layout.holes[i]) > 0;
-                if showing && !was_showing[i] {
+                let is_whacked = matches!(hole.mole_look, MoleLook::Whacked { .. });
+                let is_up = lines_showing(hole.mole_height, layout.holes[i]) > 0 && !is_whacked;
+                if is_up && !up[i] {
                     shown_at[i] = Some(now);
                 }
-                was_showing[i] = showing;
+                up[i] = is_up;
             }
             session.events.extend(events);
         }
@@ -594,59 +659,99 @@ mod tests {
                 reaction_ms,
                 ..PERFECT_AIM
             };
-            let clicks = watch(traits, 1, 40).await.clicks;
-            let mut delays = vec![];
-            for (i, click) in clicks.iter().enumerate() {
-                let is_same =
-                    |other: &Click| (other.hole, other.shown_at) == (click.hole, click.shown_at);
-                if !clicks[..i].iter().any(is_same) {
-                    delays.push((click.at - click.shown_at.unwrap()).as_secs_f64());
-                }
-            }
-            delays.iter().sum::<f64>() / delays.len() as f64
+            let session = watch(traits, 1, 40).await;
+            let first_clicks = session.first_clicks();
+            let delays = first_clicks.iter().map(|c| c.at - c.shown_at.unwrap());
+            delays.sum::<Duration>().as_secs_f64() / first_clicks.len() as f64
         };
 
         assert!(average_delay(600.0).await > average_delay(200.0).await + 0.2);
     }
 
+    // their fastest is about half their average, once their form & luck are both good
     #[tokio::test]
-    async fn clicks_no_faster_than_they_can_and_a_careful_player_waits_to_see_what_each_did() {
-        let quickest = async |confidence| {
-            let traits = Traits {
-                confidence,
-                reaction_ms: 500.0,
-                click_ms: 100.0,
-                ..PERFECT_AIM
-            };
-            let clicks = watch(traits, 1, 40).await.clicks;
-            let gaps = clicks.windows(2).map(|pair| pair[1].at - pair[0].at);
-            gaps.min().expect("a few clicks").as_millis()
+    async fn clicks_no_faster_than_they_can_wherever_they_click_next() {
+        let traits = Traits {
+            confidence: 1.0,
+            click_ms: 600.0,
+            ..PERFECT_AIM
         };
+        let session = watch(traits, 1, 40).await;
 
-        let (confident, careful) = (quickest(1.0).await, quickest(0.0).await);
+        let gaps = session.pairs().map(|(a, b)| b.at - a.at);
+        let quickest = gaps.min().expect("a few clicks");
+        assert!((300..600).contains(&quickest.as_millis()), "{quickest:?}");
+    }
 
-        assert!((40..200).contains(&confident), "{confident}");
-        assert!(careful > 200, "{careful}");
+    #[tokio::test]
+    async fn a_careful_player_waits_to_see_what_each_click_did() {
+        let traits = Traits {
+            confidence: 0.0,
+            reaction_ms: 600.0,
+            click_ms: 100.0,
+            ..PERFECT_AIM
+        };
+        let session = watch(traits, 1, 40).await;
+
+        let quickest = session.pairs().map(|(a, b)| b.at - a.at).min();
+        assert!(quickest.expect("a few clicks") >= Duration::from_millis(300));
+    }
+
+    #[tokio::test]
+    async fn the_hand_sets_off_for_the_next_mole_while_the_finger_recovers() {
+        let traits = Traits {
+            confidence: 1.0,
+            reaction_ms: 200.0,
+            click_ms: 800.0,
+            focus_secs: 10_000.0,
+            ..PERFECT_AIM
+        };
+        let session = watch(traits, 1, 60).await;
+
+        let average = |gaps: Vec<Duration>| {
+            assert!(gaps.len() >= 5, "{gaps:?}");
+            gaps.iter().sum::<Duration>().as_secs_f64() / gaps.len() as f64
+        };
+        let gaps = |is_wanted: &dyn Fn(&Click, &Click) -> bool| {
+            let pairs = session.pairs().filter(|(a, b)| is_wanted(a, b));
+            average(pairs.map(|(a, b)| b.at - a.at).collect())
+        };
+        let same_mole = gaps(&|a, b| a.hole == b.hole);
+        // one they already knew about, so there was nothing else to wait for
+        let known_for = Duration::from_millis(600);
+        let next_mole = gaps(&|a, b| a.hole != b.hole && b.shown_at.unwrap() + known_for < a.at);
+        assert!(next_mole < same_mole + 0.1, "{next_mole} {same_mole}");
     }
 
     #[tokio::test]
     async fn finishes_off_a_mole_before_starting_on_another() {
-        let clicks = watch(PERFECT_AIM, 1, 40).await.clicks;
+        let session = watch(PERFECT_AIM, 1, 40).await;
 
-        let hits: Vec<_> = clicks.iter().filter(|click| click.hit).collect();
-        let same_hole = hits.windows(2).filter(|pair| pair[0].hole == pair[1].hole);
-        assert!(same_hole.count() * 3 > hits.len(), "{clicks:?}");
+        let started_on = |(a, b): &(&Click, &Click)| a.hit && !a.whacked && b.up[a.hole];
+        let pairs: Vec<_> = session.pairs().filter(started_on).collect();
+        assert!(pairs.len() > 5, "{pairs:?}");
+        for (a, b) in pairs {
+            assert_eq!(a.hole, b.hole, "{a:?} {b:?}");
+        }
     }
 
     #[tokio::test]
-    async fn tries_again_after_a_miss() {
+    async fn notices_a_miss_and_aims_again() {
         let traits = Traits {
             aim_error: 3.0,
+            confidence: 0.0,
             ..AVERAGE
         };
-        let session = watch(traits, 1, 40).await;
+        let session = watch(traits, 1, 60).await;
 
-        assert!(session.whacks() > 0, "{:?}", session.events);
+        // while the mole they missed is still there
+        let missed = |(a, b): &(&Click, &Click)| !a.hit && a.up[a.hole] && b.up[a.hole];
+        let pairs: Vec<_> = session.pairs().filter(missed).collect();
+        assert!(pairs.len() > 5, "{pairs:?}");
+        let same_mole = pairs.iter().filter(|(a, b)| a.hole == b.hole).count();
+        assert!(same_mole * 2 > pairs.len(), "{pairs:?}");
+        let same_place = pairs.iter().filter(|(a, b)| a.position == b.position);
+        assert!(same_place.count() * 4 < pairs.len(), "{pairs:?}");
     }
 
     #[test]
@@ -710,6 +815,39 @@ mod tests {
         };
 
         assert!(whacks(2.0).await < whacks(1000.0).await);
+    }
+
+    #[tokio::test]
+    async fn nothing_sinks_in_during_a_lapse() {
+        let traits = Traits {
+            reaction_ms: 1000.0,
+            focus_secs: 2.0,
+            lapse_ms: 1000.0,
+            ..PERFECT_AIM
+        };
+        let session = watch(traits, 1, 60).await;
+
+        let interrupted =
+            |&&(shown_at, at): &&(_, _)| session.attention(shown_at, at) < at - shown_at;
+        let sightings: Vec<_> = session.sightings.iter().filter(interrupted).collect();
+        assert!(sightings.len() > 5, "{sightings:?}");
+        for &(shown_at, at) in sightings {
+            // they still need all of their usual time to react
+            let attention = session.attention(shown_at, at);
+            assert!(attention >= Duration::from_millis(500), "{attention:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_level_never_starts_in_the_middle_of_a_lapse() {
+        // they'd have lost interest long before the start card goes
+        let traits = Traits {
+            focus_secs: 0.5,
+            ..AVERAGE
+        };
+        let session = watch(traits, 1, 10).await;
+
+        assert!(session.lapses[0].0 > session.levels[0], "{session:?}");
     }
 
     #[tokio::test]
