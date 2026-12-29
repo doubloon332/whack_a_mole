@@ -9,6 +9,7 @@ mod hole;
 mod journal;
 mod message_format;
 mod mole;
+mod overlay_display;
 mod renderer;
 mod thoughts;
 mod tracing_layer;
@@ -24,7 +25,6 @@ use chrono::Local;
 
 use std::io;
 
-use config::GameConfig;
 use game::Game;
 use journal::Journal;
 use message_format::BoardLayout;
@@ -76,13 +76,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let journal = Journal::new(event_rx, game_tx.clone());
-    let mut game = Game::new(
-        GameConfig::default(),
-        game_tx,
-        event_tx,
-        layout_rx,
-        shutdown_tx,
-    );
+    let mut game = Game::new(game_tx, event_tx, layout_rx, shutdown_tx);
     game.init();
     tracing::info!(
         "Initialized game with {} moles and {} holes",

@@ -283,7 +283,7 @@ impl GameDisplay {
         let area = area.intersection(frame.area());
         let mut layout = BoardLayout {
             garden: area,
-            holes: vec![],
+            ..BoardLayout::default()
         };
         if area.is_empty() {
             return layout;

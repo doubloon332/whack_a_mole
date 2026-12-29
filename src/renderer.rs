@@ -2,9 +2,10 @@
 
 use crate::game_display::GameDisplay;
 use crate::message_format::{
-    BoardLayout, BoardSnapshot, GamePanelOp, PanelContent, PanelKind, PanelOps, RenderMessage,
-    TextEntry, TextPanelOp, TextStyle,
+    BoardLayout, BoardSnapshot, GamePanelOp, Overlay, PanelContent, PanelKind, PanelOps,
+    RenderMessage, TextEntry, TextPanelOp, TextStyle,
 };
+use crate::overlay_display;
 
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::execute;
@@ -58,6 +59,7 @@ struct Screen {
     top_left_panel_percent: u16,
     top_right_panel_percent: u16,
     panels: Vec<Panel>,
+    overlay: Option<Overlay>,
 }
 
 impl Default for Screen {
@@ -87,6 +89,7 @@ impl Default for Screen {
                     border_color: Color::Cyan,
                 },
             ],
+            overlay: None,
         }
     }
 }
@@ -186,6 +189,7 @@ impl Renderer {
     fn apply(&mut self, msg: RenderMessage) {
         match msg {
             RenderMessage::Resize => {} // drawing always uses the current size
+            RenderMessage::Overlay(overlay) => self.screen.overlay = overlay,
             RenderMessage::Panel(update) => {
                 if let Some(panel) = self.screen.panel_mut(update.target) {
                     match update.op {
@@ -303,6 +307,9 @@ fn render(frame: &mut Frame, screen: &Screen) -> BoardLayout {
                 board_layout = game_display.render(frame, board_area, snapshot);
             }
         }
+    }
+    if let Some(overlay) = &screen.overlay {
+        board_layout.choices = overlay_display::render(frame, game_layout[0], overlay);
     }
     board_layout
 }

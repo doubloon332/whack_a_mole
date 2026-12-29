@@ -28,8 +28,10 @@ between tasks with locks.
 - `thoughts.rs`: what's on Bob the gardener's mind, how far gone he is, and the settings for both.
 - `renderer.rs`: panels and the terminal. Draws only when there's something new.
 - `game_display.rs`: draws the garden. The only code that knows where holes are on screen.
-- `config.rs`: HP, damage, escapes and mole timings. Don't hard-code these anywhere else. The
-  number of moles and holes is still set in `game.rs`.
+- `overlay_display.rs`: draws the card shown over the garden while the game waits for the player.
+  `Game::overlay` is the only record of which card is up; the moles only move while there isn't one.
+- `config.rs`: difficulties, levels, moles, HP, damage, escapes and mole timings. Don't hard-code
+  these anywhere else.
 - `main.rs`: starts the tasks. If one fails, it stops the rest so the terminal is always reset.
 - `message_format.rs`: all message types. Other work depends on these, so say so if you change one.
 

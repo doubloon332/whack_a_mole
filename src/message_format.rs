@@ -1,5 +1,7 @@
 // Message formats for cross-task communication
 
+use crate::config::Difficulty;
+
 use ratatui::layout::{Position, Rect};
 
 use std::collections::VecDeque;
@@ -29,8 +31,9 @@ pub enum GameEvent {
 // where everything was last drawn, in screen cells, sent from Renderer -> Game
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BoardLayout {
-    pub garden: Rect,     // the Garden, inside its border
-    pub holes: Vec<Rect>, // in the same order as BoardSnapshot's holes
+    pub garden: Rect,       // the Garden, inside its border
+    pub holes: Vec<Rect>,   // in the same order as BoardSnapshot's holes
+    pub choices: Vec<Rect>, // the start card's difficulties, in the order of Difficulty::ALL
 }
 
 impl BoardLayout {
@@ -44,7 +47,17 @@ impl BoardLayout {
 // message to be passed between Game & Renderer
 pub enum RenderMessage {
     Panel(PanelUpdate),
-    Resize, // the terminal changed size, so the screen needs a redraw
+    Overlay(Option<Overlay>), // the card to show over the garden, or None to take it away
+    Resize,                   // the terminal changed size, so the screen needs a redraw
+}
+
+// a card shown over the garden while the game waits for the player
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Overlay {
+    Start { selected: Difficulty },
+    LevelCleared { level: u32 },
+    Won { score: u32 },
+    Lost { level: u32, score: u32 },
 }
 
 // what panel to update & with what - used with RenderMessage

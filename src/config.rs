@@ -3,8 +3,33 @@
 use std::ops::RangeInclusive;
 use std::time::Duration;
 
+// how many levels there are to clear before the game is won
+pub const NUM_LEVELS: u32 = 5;
+
+// where a game starts; every level after that is harder
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Difficulty {
+    Easy,
+    #[default]
+    Medium,
+    Hard,
+}
+
+impl Difficulty {
+    pub const ALL: [Self; 3] = [Self::Easy, Self::Medium, Self::Hard];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Easy => "Easy",
+            Self::Medium => "Medium",
+            Self::Hard => "Hard",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GameConfig {
+    pub num_moles: u64, // and as many holes
     pub mole_hp: u32,
     pub whacker_damage: u32, // taken off a mole's HP by each hit
     pub points_per_whack: u32,
@@ -17,12 +42,20 @@ pub struct GameConfig {
 impl Default for GameConfig {
     fn default() -> Self {
         Self {
+            num_moles: 8,
             mole_hp: 100,
             whacker_damage: 50,
             points_per_whack: 100,
             max_escapes: 50, // a starting guess, not part of the baseline
             mole_timings: MoleTimings::default(),
         }
+    }
+}
+
+impl GameConfig {
+    // the settings for one level, counting from 1
+    pub fn for_level(_difficulty: Difficulty, _level: u32) -> Self {
+        Self::default() // every level is the same until the levels are built
     }
 }
 
