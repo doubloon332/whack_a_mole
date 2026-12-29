@@ -496,7 +496,7 @@ mod tests {
     use crate::message_format::{HoleSnapshot, WhackerSnapshot};
     use crate::mole::{Mole, MoleStage};
     use ratatui::{Terminal, backend::TestBackend};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     // inside of the Garden panel's border on an 80x24 terminal
     const GARDEN: Rect = Rect::new(0, 0, 46, 14);
@@ -642,9 +642,10 @@ mod tests {
         let tick = Duration::from_millis(GAME_TICK_DURATION_IN_MILLIS);
         for art in HOLE_ART.iter().chain([&TINY_HOLE_ART]) {
             for before in [MoleStage::Down, MoleStage::Up] {
+                let config = GameConfig::default();
                 let mut mole = Mole {
                     stage: before,
-                    ..Mole::new(&GameConfig::default())
+                    ..Mole::new(&config, Instant::now(), &mut rand::make_rng())
                 };
                 mole.update(mole.stage_ends_at);
                 let (start, end) = (mole.stage_started_at, mole.stage_ends_at);

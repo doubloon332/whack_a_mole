@@ -27,6 +27,7 @@ use tracing_subscriber::prelude::*;
 use chrono::Local;
 
 use std::io;
+use std::time::Instant;
 
 use game::Game;
 use journal::Journal;
@@ -79,8 +80,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let journal = Journal::new(event_rx, game_tx.clone());
-    let mut game = Game::new(game_tx, event_tx, layout_rx, shutdown_tx);
-    game.init();
+    let now = Instant::now();
+    let rng = rand::make_rng();
+    let mut game = Game::new(game_tx, event_tx, layout_rx, shutdown_tx, now, rng);
+    game.init(now);
     tracing::info!(
         "Initialized game with {} moles and {} holes",
         game.num_moles,
