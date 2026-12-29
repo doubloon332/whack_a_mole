@@ -1313,6 +1313,10 @@ mod tests {
             let is_right = |(_, left, right): &(i32, i32, i32)| *left <= 0 && *right >= 4;
             assert!(moments.iter().any(is_left), "{place}");
             assert!(moments.iter().any(is_right), "{place}");
+            // it only streams to the left while the pole goes right, or just after
+            for pair in moments.windows(8).filter(|pair| is_left(&pair[7])) {
+                assert!(pair[7].0 >= pair[0].0, "{pair:?} in {place}");
+            }
         }
     }
 
@@ -1330,6 +1334,8 @@ mod tests {
                 assert!(cloth >= size / 8, "{cloth} at {frame}:\n{text}");
                 let face = ["~", "^", "ω"].map(|part| text.matches(part).count());
                 assert_eq!(face, [1; 3], "{width}x{height} at {frame}:\n{text}");
+                let eyes = text.lines().find(|line| line.contains('~')).unwrap();
+                assert!(eyes.contains(['o', '-']), "{width}x{height} at {frame}");
             }
         }
     }

@@ -15,6 +15,8 @@ use std::time::Duration;
 
 const CLOTH_STEPS: u32 = 24;
 const FOLDS: f32 = 1.1; // ripples along the cloth at any one time
+const RIPPLE: Duration = Duration::from_millis(667); // between one & the next
+const GUST: Duration = Duration::from_millis(1900); // the same for the breeze
 
 type Point = (f32, f32);
 
@@ -30,17 +32,28 @@ fn ease(part: f32) -> f32 {
 
 // ---- Timing ----
 
+// how many seconds into something that repeats it is, worked out before it's a float, which would get
+// too coarse to be smooth if the card was left up for hours
+fn seconds_into(time: Duration, period: Duration) -> f32 {
+    Duration::from_nanos((time.as_nanos() % period.as_nanos()) as u64).as_secs_f32()
+}
+
+// how far round a cycle it is, in radians
+fn angle(time: Duration, period: Duration) -> f32 {
+    TAU * seconds_into(time, period) / period.as_secs_f32()
+}
+
 // how hard the mole's trying, from 0.0 during a breather to 1.0 in the middle of its waves
 fn effort(time: Duration) -> f32 {
     let waving = WAVE * WAVES;
-    let time = time.as_secs_f32() % (waving + BREATHER).as_secs_f32();
-    ease(time / 0.4) * ease((waving.as_secs_f32() - time) / 0.5 + 0.3)
+    let seconds = seconds_into(time, waving + BREATHER);
+    ease(seconds / 0.4) * ease((waving.as_secs_f32() - seconds) / 0.5 + 0.3)
 }
 
 // which side of a wave it's on, from -1.0 for the far left to 1.0 for the far right
 fn swing(time: Duration) -> f32 {
-    let time_in_phrase = time.as_secs_f32() % (WAVE * WAVES + BREATHER).as_secs_f32();
-    effort(time) * (time_in_phrase / WAVE.as_secs_f32() * TAU).sin()
+    let seconds = seconds_into(time, WAVE * WAVES + BREATHER);
+    effort(time) * (TAU * seconds / WAVE.as_secs_f32()).sin()
 }
 
 // how far the pole leans from upright, in degrees, positive to the right
@@ -134,8 +147,7 @@ impl WhiteFlag {
         let tied = |along: f32| (grip.0 + sin * along, grip.1 - cos * along);
         // it starts just below the knob
         let (mut top, mut bottom) = (tied(self.pole - 1.0), tied(self.pole - 1.0 - self.hoist));
-        let seconds = time.as_secs_f32();
-        let breeze = 0.55 + 0.17 * (seconds * TAU / 1.9).sin();
+        let breeze = 0.55 + 0.17 * angle(time, GUST).sin();
         let step = self.fly / CLOTH_STEPS as f32;
 
         let mut strips = vec![];
@@ -144,7 +156,7 @@ impl WhiteFlag {
             let pull = (-1.3 * speed(time.saturating_sub(WAVE.mul_f32(CLOTH_LAG * out)))).tanh();
             let across = pull + breeze * (1.0 - pull.abs());
             let sag = 0.12 + 0.63 * (1.0 - across.abs());
-            let ripple = TAU * (FOLDS * out - 1.5 * seconds);
+            let ripple = TAU * FOLDS * out - angle(time, RIPPLE);
             let swell = 0.6 * out.sqrt() * (0.25 + 0.75 * pull.abs());
             strips.push(Strip {
                 top,
@@ -153,8 +165,8 @@ impl WhiteFlag {
             });
             // it bunches up as it turns over, instead of dropping its full length
             let step = step * across.hypot(sag).min(1.0);
-            let angle = sag.atan2(across) + swell * ripple.sin();
-            let (down, along) = (angle.sin() * step, angle.cos() * step);
+            let slope = sag.atan2(across) + swell * ripple.sin();
+            let (down, along) = (slope.sin() * step, slope.cos() * step);
             top = (top.0 + along, top.1 + down);
             bottom = (bottom.0 + along, bottom.1 + down);
         }
@@ -198,6 +210,23 @@ impl WhiteFlag {
             let is_end = y == tip || y == end;
             let color = if is_end { FLAG_KNOB } else { FLAG_POLE };
             scene.pixel(x.floor() as i32, y, color);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::animation::WAVE_FRAME;
+
+    #[test]
+    fn it_waves_just_the_same_after_being_left_for_weeks() {
+        let phrase = WAVE * WAVES + BREATHER;
+        let frames = phrase.div_duration_f32(WAVE_FRAME) as u32;
+        for time in (0..frames).map(|frame| phrase + WAVE_FRAME * frame) {
+            let much_later = time + phrase * 200_000;
+            assert!((lean(time) - lean(much_later)).abs() < 0.01, "{time:?}");
+            assert!((speed(time) - speed(much_later)).abs() < 0.01, "{time:?}");
         }
     }
 }

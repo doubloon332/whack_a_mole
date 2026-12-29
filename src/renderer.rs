@@ -551,7 +551,7 @@ mod tests {
             let controls = &draw_lines(&screen)[23];
             assert!(controls.contains(expected), "{overlay:?}");
             // the number of moles is up to the difficulty
-            assert!(!controls.contains("moles"), "{controls}");
+            assert!(!controls.contains(['[', ']']), "{controls}");
         }
     }
 
