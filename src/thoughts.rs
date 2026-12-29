@@ -10,7 +10,7 @@ use std::time::Duration;
 
 // how far gone he is runs from 1 (mild) to 10 (unhinged), the same scale as the thoughts' ratings
 const DECLINE_AT_LEVEL_1: f32 = 2.0;
-const DECLINE_PER_LEVEL: f32 = 1.0;
+const DECLINE_PER_LEVEL: f32 = 2.0;
 const DECLINE_PER_MINUTE: f32 = 0.0; // for time spent in the level; 0.0 turns this off
 
 // he has thoughts rated up to how far gone he is, and down to this much milder
@@ -170,6 +170,7 @@ mod tests {
         let start = decline(1, Duration::ZERO);
 
         assert!(decline(2, Duration::ZERO) > start);
+        assert_eq!(decline(5, Duration::ZERO), 10.0);
         assert_eq!(decline(1, MINUTE), start + DECLINE_PER_MINUTE);
     }
 

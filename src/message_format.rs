@@ -114,6 +114,9 @@ pub enum TextStyle {
 // game board updates from Game -> Renderer
 pub struct BoardSnapshot {
     pub holes: Vec<HoleSnapshot>,
+    pub level: u32,
+    pub whacks: u32,
+    pub whacks_to_clear: u32,
     pub score: u32,
     pub escapes: u32,
     pub max_escapes: u32,

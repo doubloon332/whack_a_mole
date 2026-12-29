@@ -3,8 +3,53 @@
 use std::ops::RangeInclusive;
 use std::time::Duration;
 
-// how many levels there are to clear before the game is won
+// ---- Settings to tune by playing ----
+
+// More levels make it harder to win.
 pub const NUM_LEVELS: u32 = 5;
+
+// Hardness counts steps from the play-tested baseline (Medium level 3).
+// It's the level minus BASE_LEVEL plus the difficulty offset, currently -4 to +4.
+// Higher hardness means more moles and shorter stages.
+
+// Lower the baseline level to make every level harder.
+const BASE_LEVEL: u32 = 3;
+// Raise an offset to make that difficulty harder from the start.
+const EASY_OFFSET: i32 = -2;
+const MEDIUM_OFFSET: i32 = 0;
+const HARD_OFFSET: i32 = 2;
+
+// More moles (one per hole) make it harder to keep up.
+// Raise the minimum to make the easiest levels busier.
+pub const MIN_MOLES: u64 = 5;
+// Raise the play-tested count of 8 at hardness zero to add moles across levels.
+const BASE_MOLES: i32 = 8;
+
+// Raise the starting target to require more whacks on every level.
+const BASE_WHACKS: u32 = 10;
+// Added once per level, including level 1. Raise it for steeper goals.
+const WHACKS_PER_LEVEL: u32 = 5;
+// More HP makes a mole harder to finish off.
+const MOLE_HP: u32 = 100;
+// Less damage per hit means more hits to whack a mole.
+const WHACKER_DAMAGE: u32 = 50;
+// More points per whack raises the score without changing difficulty.
+const POINTS_PER_WHACK: u32 = 100;
+// Lower the escape limit to lose sooner. This is still a first guess.
+const MAX_ESCAPES: u32 = 50;
+
+// Play-tested stage lengths at hardness zero, in milliseconds.
+// Shorter waits underground bring moles back faster.
+const DOWN_MS: RangeInclusive<u64> = 2000..=5000;
+// A faster rise gives less time to hit a mole on the way up.
+const RISE_MS: u64 = 400;
+// Shorter stays above ground leave less time for a second hit.
+const UP_MS: RangeInclusive<u64> = 1500..=3000;
+// A faster retreat makes last-second hits harder.
+const SINK_MS: u64 = 400;
+// Below 1, each step up in hardness is faster (0.92 cuts stage lengths by 8%).
+// Lower values make positive hardness harder and negative hardness easier.
+const TIME_FACTOR: f64 = 0.92;
 
 // where a game starts; every level after that is harder
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -33,7 +78,8 @@ pub struct GameConfig {
     pub mole_hp: u32,
     pub whacker_damage: u32, // taken off a mole's HP by each hit
     pub points_per_whack: u32,
-    pub max_escapes: u32, // only shown for now; the losing rule will come from play testing
+    pub max_escapes: u32,
+    pub whacks_to_clear: u32,
     pub mole_timings: MoleTimings,
 }
 
@@ -41,21 +87,28 @@ pub struct GameConfig {
 // 8 holes & the default MoleTimings, at the middle of a medium game.
 impl Default for GameConfig {
     fn default() -> Self {
-        Self {
-            num_moles: 8,
-            mole_hp: 100,
-            whacker_damage: 50,
-            points_per_whack: 100,
-            max_escapes: 50, // a starting guess, not part of the baseline
-            mole_timings: MoleTimings::default(),
-        }
+        Self::for_level(Difficulty::Medium, BASE_LEVEL)
     }
 }
 
 impl GameConfig {
     // the settings for one level, counting from 1
-    pub fn for_level(_difficulty: Difficulty, _level: u32) -> Self {
-        Self::default() // every level is the same until the levels are built
+    pub fn for_level(difficulty: Difficulty, level: u32) -> Self {
+        let offset = match difficulty {
+            Difficulty::Easy => EASY_OFFSET,
+            Difficulty::Medium => MEDIUM_OFFSET,
+            Difficulty::Hard => HARD_OFFSET,
+        };
+        let hardness = level as i32 - BASE_LEVEL as i32 + offset;
+        Self {
+            num_moles: (BASE_MOLES + hardness).max(MIN_MOLES as i32) as u64,
+            mole_hp: MOLE_HP,
+            whacker_damage: WHACKER_DAMAGE,
+            points_per_whack: POINTS_PER_WHACK,
+            max_escapes: MAX_ESCAPES,
+            whacks_to_clear: BASE_WHACKS + WHACKS_PER_LEVEL * level,
+            mole_timings: MoleTimings::for_hardness(hardness),
+        }
     }
 }
 
@@ -70,11 +123,54 @@ pub struct MoleTimings {
 
 impl Default for MoleTimings {
     fn default() -> Self {
+        Self::for_hardness(0)
+    }
+}
+
+impl MoleTimings {
+    fn for_hardness(hardness: i32) -> Self {
+        let factor = TIME_FACTOR.powi(hardness);
+        let scaled = |ms| Duration::from_millis(ms).mul_f64(factor);
         Self {
-            down: Duration::from_millis(2000)..=Duration::from_millis(5000),
-            rise: Duration::from_millis(400),
-            up: Duration::from_millis(1500)..=Duration::from_millis(3000),
-            sink: Duration::from_millis(400),
+            down: scaled(*DOWN_MS.start())..=scaled(*DOWN_MS.end()),
+            rise: scaled(RISE_MS),
+            up: scaled(*UP_MS.start())..=scaled(*UP_MS.end()),
+            sink: scaled(SINK_MS),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hardness_scales_the_board_and_every_stage() {
+        for (difficulty, offset) in [
+            (Difficulty::Easy, -2),
+            (Difficulty::Medium, 0),
+            (Difficulty::Hard, 2),
+        ] {
+            for level in 1..=5 {
+                let config = GameConfig::for_level(difficulty, level);
+                let hardness = level as i32 - 3 + offset;
+                assert_eq!(config.num_moles, (8 + hardness).max(5) as u64);
+                let scaled = |ms| Duration::from_millis(ms).mul_f64(0.92_f64.powi(hardness));
+                let timings = config.mole_timings;
+                assert_eq!(timings.down, scaled(2000)..=scaled(5000));
+                assert_eq!(timings.rise, scaled(400));
+                assert_eq!(timings.up, scaled(1500)..=scaled(3000));
+                assert_eq!(timings.sink, scaled(400));
+                assert_eq!(
+                    (
+                        config.mole_hp,
+                        config.whacker_damage,
+                        config.points_per_whack,
+                        config.max_escapes
+                    ),
+                    (100, 50, 100, 50)
+                );
+            }
         }
     }
 }
