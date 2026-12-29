@@ -356,7 +356,7 @@ impl GameDisplay {
             }
             whacker_display::draw(buf, area, whacker, art.width());
         }
-        for (hole, hole_area) in snapshot.holes.iter().zip(&mut layout.holes) {
+        for (i, (hole, &hole_area)) in snapshot.holes.iter().zip(&layout.holes).enumerate() {
             let visible = art.visible_lines(hole.mole_height) as u16;
             let head = Rect {
                 x: hole_area.x + radius - art.head_width() / 2,
@@ -366,12 +366,12 @@ impl GameDisplay {
             };
             match hole.mole_look {
                 MoleLook::Whacked { frame } => {
-                    draw_send_off(buf, area, *hole_area, art, frame, snapshot.points_per_whack);
+                    draw_send_off(buf, area, hole_area, art, frame, snapshot.points_per_whack);
                 }
                 MoleLook::Asleep { frame } if visible > 0 => draw_snores(buf, area, head, frame),
                 MoleLook::InSaucepan if visible > 0 && art.mole.len() > 1 => {
-                    // a click on any part of it counts, even where it sticks out above the hole
-                    *hole_area = hole_area.union(draw_saucepan(buf, area, *hole_area, head));
+                    let base = draw_saucepan(buf, area, hole_area, head);
+                    layout.saucepans.extend(base.map(|base| (i, base)));
                 }
                 _ => {}
             }
@@ -400,9 +400,9 @@ fn draw_snores(buf: &mut Buffer, garden: Rect, head: Rect, frame: u32) {
     }
 }
 
-// a saucepan worn upside down between the ears, in the same steel as the spade, returning the area it
-// takes up; its base is cut off if there's no room above the mole
-fn draw_saucepan(buf: &mut Buffer, garden: Rect, hole: Rect, head: Rect) -> Rect {
+// a saucepan worn upside down between the ears, in the same steel as the spade, returning where its
+// base is, unless there's no room for that above the mole
+fn draw_saucepan(buf: &mut Buffer, garden: Rect, hole: Rect, head: Rect) -> Option<Rect> {
     let (left, right) = (head.x + 1, head.right() - 1);
     for x in left..right {
         let color = if x == left + 1 { BLADE_SHINE } else { BLADE };
@@ -412,16 +412,13 @@ fn draw_saucepan(buf: &mut Buffer, garden: Rect, hole: Rect, head: Rect) -> Rect
         buf[(x, head.y)].set_char('▀').set_fg(SHAFT);
     }
     if head.y == garden.y {
-        return Rect { height: 1, ..head };
+        return None;
     }
-    for x in left + 1..right - 1 {
-        buf[(x, head.y - 1)].set_char('▄').set_fg(BLADE_EDGE);
+    let base = Rect::new(left + 1, head.y - 1, right - left - 2, 1);
+    for position in base.positions() {
+        buf[position].set_char('▄').set_fg(BLADE_EDGE);
     }
-    Rect {
-        y: head.y - 1,
-        height: 2,
-        ..head
-    }
+    Some(base)
 }
 
 // a saucepan knocked off a mole, tumbling away to the left in an arc; like the spade, it's drawn in
@@ -848,6 +845,29 @@ mod tests {
                     for position in pan {
                         assert_eq!(layout.hole_at(position), Some(raised), "{num_holes}");
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_saucepan_takes_no_clicks_from_the_moles_around_it() {
+        for panel in [GARDEN, Rect::new(0, 0, 70, 25), Rect::new(0, 0, 118, 39)] {
+            for num_holes in MIN_HOLES..=MAX_HOLES {
+                let mut snapshot = board(num_holes, |_| 1.0);
+                let mut buf = Buffer::empty(panel);
+                let without = GameDisplay::new().draw(&mut buf, panel, &snapshot);
+                for hole in &mut snapshot.holes {
+                    hole.mole_look = MoleLook::InSaucepan;
+                }
+                let layout = GameDisplay::new().draw(&mut buf, panel, &snapshot);
+
+                for position in panel.positions().filter(|p| !is_steel(&buf[*p])) {
+                    assert_eq!(
+                        layout.hole_at(position),
+                        without.hole_at(position),
+                        "{num_holes} holes at {position}"
+                    );
                 }
             }
         }

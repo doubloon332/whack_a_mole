@@ -59,7 +59,7 @@ pub fn draw(
     vec![]
 }
 
-// a row of holes across an area, returning where they are
+// a row of holes across an area, returning where they are, along with any saucepans above them
 fn draw_moles(buf: &mut Buffer, area: Rect, moles: &[(f32, MoleLook)]) -> Vec<Rect> {
     let holes = (0..)
         .zip(moles)
@@ -75,7 +75,11 @@ fn draw_moles(buf: &mut Buffer, area: Rect, moles: &[(f32, MoleLook)]) -> Vec<Re
         holes,
         ..BoardSnapshot::default()
     };
-    GameDisplay::new().draw(buf, area, &snapshot).holes
+    let mut layout = GameDisplay::new().draw(buf, area, &snapshot);
+    for (hole, base) in layout.saucepans {
+        layout.holes[hole] = layout.holes[hole].union(base);
+    }
+    layout.holes
 }
 
 // ---- The start screen ----

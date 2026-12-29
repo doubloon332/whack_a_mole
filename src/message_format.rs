@@ -35,14 +35,23 @@ pub enum GameEvent {
 // where everything was last drawn, in screen cells, sent from Renderer -> Game
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BoardLayout {
-    pub garden: Rect,             // the Garden, inside its border
-    pub holes: Vec<Rect>,         // in the same order as BoardSnapshot's holes
-    pub choices: Vec<Rect>,       // the start card's difficulties, in the order of Difficulty::ALL
+    pub garden: Rect,                  // the Garden, inside its border
+    pub holes: Vec<Rect>,              // in the same order as BoardSnapshot's holes
+    pub saucepans: Vec<(usize, Rect)>, // the bases of any in view, which can stick out of their holes
+    pub choices: Vec<Rect>, // the start card's difficulties, in the order of Difficulty::ALL
     pub overlay: Option<Overlay>, // the card that was up, as all this is out of date once it changes
 }
 
 impl BoardLayout {
     pub fn hole_at(&self, position: Position) -> Option<usize> {
+        // saucepans are on top of everything, even the hole above
+        let saucepan = self
+            .saucepans
+            .iter()
+            .rfind(|(_, base)| base.contains(position));
+        if let Some(&(hole, _)) = saucepan {
+            return Some(hole);
+        }
         // holes overlap on tiny screens, where the last one drawn is on top
         self.holes.iter().rposition(|area| area.contains(position))
     }
