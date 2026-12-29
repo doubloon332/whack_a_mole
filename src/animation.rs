@@ -58,3 +58,93 @@ pub const FIRST_STAR_FRAME: u32 = 3; // as the last sparks fade
 pub const STAR_TURN: f32 = 0.08; // how far around the mole's head they go each frame
 pub const STARS: [Color; 2] = [Color::Indexed(226), Color::Indexed(51)];
 pub const POINTS: Color = Color::Indexed(118);
+
+// ---- The start screen & the cards ----
+
+// how much of one part of a card's arrival is done, from 0.0 to 1.0
+pub fn progress(age: Duration, start: Duration, length: Duration) -> f32 {
+    age.saturating_sub(start).div_duration_f32(length).min(1.0)
+}
+
+// 0.0 to 1.0, going a little too far before settling
+pub fn spring(progress: f32) -> f32 {
+    let left = progress - 1.0;
+    1.0 + (LIFT_OVERSHOOT + 1.0) * left.powi(3) + LIFT_OVERSHOOT * left.powi(2)
+}
+
+// 0.0 to 1.0, slowing down towards the end
+pub fn settle(progress: f32) -> f32 {
+    1.0 - (1.0 - progress).powi(3)
+}
+
+// one step of what a card does while it waits
+pub const IDLE_FRAME: Duration = Duration::from_millis(300);
+
+// start screen: the title comes up a letter at a time, then the moles do & the spade glides in
+pub const LETTER_GAP: Duration = Duration::from_millis(55);
+pub const LETTER_RISE: Duration = Duration::from_millis(280);
+pub const MOLES_ENTER: Duration = Duration::from_millis(700);
+pub const START_ARRIVAL: Duration = Duration::from_millis(1100);
+pub const CHOOSE: Duration = Duration::from_millis(220); // for the spade to reach another mole
+pub const SPADE_ENTRY: f32 = 3.5; // where it comes in from; the difficulties are at 0.0 to 2.0
+pub const PEEK: f32 = 0.5; // how far up the moles that aren't selected are
+
+pub const SIGN_FALL: Duration = Duration::from_millis(180); // into place, on a card Bob's pleased with
+
+// level cleared: the last mole is whacked, the sign goes in, then a flower grows from its hole
+pub const LAST_SWING: Duration = Duration::from_millis(250);
+pub const CLEARED_SIGN: Duration = Duration::from_millis(650);
+pub const CLEARED_FLOWER: Duration = Duration::from_millis(850);
+pub const FLOWER_GROWTH: Duration = Duration::from_millis(550);
+pub const CLEARED_ARRIVAL: Duration = Duration::from_millis(1400);
+
+// won: the lawn is mown, the sign goes in, the score counts up & the last mole surrenders
+pub const MOW: Duration = Duration::from_millis(1000);
+pub const WON_SIGN: Duration = Duration::from_millis(1000);
+pub const COUNT_UP: Duration = Duration::from_millis(700);
+pub const WON_FLOWERS: Duration = Duration::from_millis(1250);
+pub const SURRENDER: Duration = Duration::from_millis(1500);
+pub const SURRENDER_RISE: Duration = Duration::from_millis(400);
+pub const WON_ARRIVAL: Duration = Duration::from_millis(2000);
+
+// lost: night falls, eyes open in the dark, then the moles come up with a sign of their own
+pub const NIGHTFALL: Duration = Duration::from_millis(700);
+pub const FIRST_EYES: Duration = Duration::from_millis(500);
+pub const EYES_GAP: Duration = Duration::from_millis(70);
+pub const LOST_SIGN: Duration = Duration::from_millis(1400);
+pub const SIGN_PUSH: Duration = Duration::from_millis(600);
+pub const LOST_ARRIVAL: Duration = Duration::from_millis(2100);
+pub const SPADE_WAVE: [f32; 2] = [80.0, 100.0]; // the angles it's waved between
+
+// signs, painted on wood
+pub const WOOD: Color = Color::Indexed(94);
+pub const WOOD_LIGHT: Color = Color::Indexed(136);
+pub const WOOD_DARK: Color = Color::Indexed(58);
+pub const OLD_WOOD: Color = Color::Indexed(238); // the difficulties that aren't selected
+pub const OLD_WOOD_LIGHT: Color = Color::Indexed(241);
+pub const OLD_WOOD_DARK: Color = Color::Indexed(236);
+pub const PAINT: Color = Color::Indexed(230);
+pub const OLD_PAINT: Color = Color::Indexed(250);
+pub const CLEARED_PAINT: Color = Color::Indexed(157);
+pub const WON_PAINT: Color = Color::Indexed(226);
+pub const LOST_PAINT: Color = Color::Indexed(217);
+
+// flowers
+pub const STEM: Color = Color::Indexed(40);
+pub const POLLEN: Color = Color::Indexed(226);
+pub const PETALS: [Color; 4] = [
+    Color::Indexed(205),
+    Color::Indexed(231),
+    Color::Indexed(209),
+    Color::Indexed(147),
+];
+
+// the mown lawn, the mower & the white flag
+pub const STRIPES: [Color; 2] = [Color::Indexed(22), Color::Indexed(28)];
+pub const FLAG: Color = Color::Indexed(231);
+
+// the garden at night
+pub const NIGHT: Color = Color::Indexed(17);
+pub const MOON: Color = Color::Indexed(230);
+pub const EYES: Color = Color::Indexed(226);
+pub const SNORE: Color = Color::Indexed(117);

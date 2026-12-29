@@ -1,10 +1,11 @@
 // Game - manages the game state, i.e. moles, whacker, gameboard, run loop, etc
 
+use crate::card::Card;
 use crate::config::{Difficulty, GameConfig};
 use crate::hole::Hole;
 use crate::message_format::{
     BoardLayout, BoardSnapshot, GameEvent, GamePanelOp, HoleSnapshot, Overlay, PanelKind, PanelOps,
-    PanelUpdate, RenderMessage,
+    PanelUpdate, RenderMessage, is_same_card,
 };
 use crate::mole::{Mole, MoleStage};
 use crate::whacker::Whacker;
@@ -46,6 +47,7 @@ pub struct Game {
     difficulty: Difficulty,
     level: u32,
     overlay: Option<Overlay>, // the card on show; the game only runs while there isn't one
+    card: Card,               // how that card is animated
     config: GameConfig,
     score: u32,
     escapes: u32,
@@ -79,6 +81,12 @@ impl Game {
             difficulty,
             level: 1,
             overlay: None,
+            card: Card::new(
+                Overlay::Start {
+                    selected: difficulty,
+                },
+                Instant::now(),
+            ),
             score: 0,
             escapes: 0,
             num_moles: config.num_moles,
@@ -113,6 +121,7 @@ impl Game {
     // stop the game & show a card until the player moves on
     fn show_overlay(&mut self, overlay: Overlay) {
         self.overlay = Some(overlay);
+        self.card = Card::new(overlay, Instant::now());
         self.whacker.stop_swing();
         self.panel_update_buffer
             .push(RenderMessage::Overlay(self.overlay));
@@ -169,11 +178,19 @@ impl Game {
     }
 
     pub async fn update_game_display(&mut self) -> Result<(), io::Error> {
-        for item in self.panel_update_buffer.drain(..) {
-            if self.render_tx.send(item).await.is_err() {
-                panic!("Render receiver dropped, quitting!")
-            };
+        if self.panel_update_buffer.is_empty() {
+            return Ok(());
         }
+        // sent as one, so that a card is never drawn without its board or the other way round
+        let messages = std::mem::take(&mut self.panel_update_buffer);
+        if self
+            .render_tx
+            .send(RenderMessage::Tick(messages))
+            .await
+            .is_err()
+        {
+            panic!("Render receiver dropped, quitting!")
+        };
         Ok(())
     }
 
@@ -202,12 +219,18 @@ impl Game {
     }
 
     fn handle_mouse_event(&mut self, mouse_event: MouseEvent) {
-        if self.overlay.is_some() {
-            return;
-        }
-        // the whacker is only redrawn on the next tick, however many times the mouse moves before then
+        // the whacker is only redrawn on the next tick, however many times the mouse moves before then,
+        // and not at all while a card is up, but it has to be in the right place afterwards
         let position = Position::new(mouse_event.column, mouse_event.row);
         self.whacker.move_to(position);
+        // the player can't have aimed at something that hasn't been drawn yet
+        if !is_same_card(self.layout_rx.borrow().overlay, self.overlay) {
+            return;
+        }
+        if let Some(overlay) = self.overlay {
+            self.handle_overlay_mouse(overlay, mouse_event);
+            return;
+        }
 
         let in_garden = self.layout_rx.borrow().garden.contains(position);
         if in_garden && mouse_event.kind == MouseEventKind::Down(MouseButton::Left) {
@@ -272,6 +295,50 @@ impl Game {
     fn handle_overlay_key(&mut self, overlay: Overlay, key: KeyCode) {
         match (overlay, key) {
             (Overlay::Start { selected }, KeyCode::Enter) => self.start_game(selected),
+            (Overlay::Start { selected }, _) => self.handle_choosing_key(selected, key),
+            _ => {}
+        }
+    }
+
+    // arrows & number keys on the start card
+    fn handle_choosing_key(&mut self, selected: Difficulty, key: KeyCode) {
+        let current = Difficulty::ALL.iter().position(|d| *d == selected);
+        let chosen = match key {
+            KeyCode::Left | KeyCode::Up => current.and_then(|i| i.checked_sub(1)),
+            KeyCode::Right | KeyCode::Down => current.map(|i| i + 1),
+            KeyCode::Char('1') => Some(0),
+            KeyCode::Char('2') => Some(1),
+            KeyCode::Char('3') => Some(2),
+            _ => None,
+        };
+        if let Some(&difficulty) = chosen.and_then(|i| Difficulty::ALL.get(i)) {
+            self.select(difficulty);
+        }
+    }
+
+    // select a difficulty on the start card, unless it already is
+    fn select(&mut self, selected: Difficulty) {
+        let overlay = Some(Overlay::Start { selected });
+        if self.overlay != overlay {
+            self.overlay = overlay;
+            self.card.choose(selected, Instant::now());
+            self.panel_update_buffer
+                .push(RenderMessage::Overlay(overlay));
+        }
+    }
+
+    // the mouse while a card is up; only the start card has anything to point at
+    fn handle_overlay_mouse(&mut self, overlay: Overlay, mouse_event: MouseEvent) {
+        let Overlay::Start { .. } = overlay else {
+            return;
+        };
+        let position = Position::new(mouse_event.column, mouse_event.row);
+        let Some(difficulty) = self.layout_rx.borrow().choice_at(position) else {
+            return;
+        };
+        match mouse_event.kind {
+            MouseEventKind::Down(MouseButton::Left) => self.start_game(difficulty),
+            MouseEventKind::Moved | MouseEventKind::Drag(_) => self.select(difficulty),
             _ => {}
         }
     }
@@ -346,6 +413,10 @@ impl Game {
     // move the whacker & every mole on to the present, telling the Renderer if anything changed
     fn update_board(&mut self, now: Instant) {
         if self.overlay.is_some() {
+            if self.card.update(now) {
+                self.panel_update_buffer
+                    .push(RenderMessage::Card(self.card.snapshot));
+            }
             return;
         }
         let garden = self.layout_rx.borrow().garden;
@@ -403,6 +474,8 @@ impl Game {
                     max_escapes: self.config.max_escapes,
                     points_per_whack: self.config.points_per_whack,
                     whacker: self.whacker.snapshot.filter(|_| self.overlay.is_none()),
+                    level: self.level,
+                    ..BoardSnapshot::default() // whacks aren't counted yet
                 })),
             }));
     }
@@ -584,6 +657,233 @@ mod tests {
         game
     }
 
+    // the start card, with the difficulties drawn side by side
+    fn choosing_game() -> Game {
+        let mut game = waiting_game();
+        game.layout_rx = watch::channel(BoardLayout {
+            garden: Rect::new(0, 0, 30, 10),
+            choices: (0..3).map(|i| Rect::new(i * 10, 0, 8, 5)).collect(),
+            overlay: game.overlay,
+            ..BoardLayout::default()
+        })
+        .1;
+        game.panel_update_buffer.clear();
+        game
+    }
+
+    fn selected(game: &Game) -> Difficulty {
+        match game.overlay {
+            Some(Overlay::Start { selected }) => selected,
+            other => panic!("expected the start card, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn arrows_move_the_selection_and_stop_at_the_ends() {
+        use Difficulty::*;
+        for (back, forward) in [
+            (KeyCode::Left, KeyCode::Right),
+            (KeyCode::Up, KeyCode::Down),
+        ] {
+            let mut game = choosing_game();
+            for (key, expected) in [
+                (forward, Hard),
+                (forward, Hard),
+                (back, Medium),
+                (back, Easy),
+                (back, Easy),
+            ] {
+                game.handle_key_event(key.into());
+                assert_eq!(selected(&game), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn number_keys_select_a_difficulty_without_starting() {
+        let mut game = choosing_game();
+        for (key, difficulty) in ['3', '1', '2'].into_iter().zip([
+            Difficulty::Hard,
+            Difficulty::Easy,
+            Difficulty::Medium,
+        ]) {
+            press(&mut game, key);
+            assert_eq!(selected(&game), difficulty);
+        }
+        for key in ['0', '4', 'x'] {
+            press(&mut game, key);
+            assert_eq!(selected(&game), Difficulty::Medium);
+        }
+    }
+
+    #[test]
+    fn moving_the_mouse_over_a_difficulty_selects_it_and_tells_the_renderer_once() {
+        let mut game = choosing_game();
+
+        for column in [22, 23, 24] {
+            mouse(&mut game, MouseEventKind::Moved, column, 2);
+        }
+        mouse(&mut game, MouseEventKind::Moved, 9, 2); // between two of them
+
+        assert_eq!(selected(&game), Difficulty::Hard);
+        assert!(matches!(
+            game.panel_update_buffer[..],
+            [RenderMessage::Overlay(Some(Overlay::Start {
+                selected: Difficulty::Hard
+            }))]
+        ));
+    }
+
+    #[test]
+    fn only_a_left_click_on_a_difficulty_starts_it() {
+        let mut game = choosing_game();
+        click(&mut game, 9);
+        mouse(&mut game, MouseEventKind::Down(MouseButton::Left), 2, 8);
+        mouse(&mut game, MouseEventKind::Down(MouseButton::Right), 2, 2);
+        assert!(game.overlay.is_some());
+        assert!(game.event_buffer.is_empty());
+
+        click(&mut game, 2);
+
+        assert_eq!(game.overlay, None);
+        assert_eq!(game.difficulty, Difficulty::Easy);
+    }
+
+    #[test]
+    fn only_moving_the_mouse_selects_a_difficulty() {
+        for kind in [
+            MouseEventKind::ScrollUp,
+            MouseEventKind::ScrollDown,
+            MouseEventKind::Down(MouseButton::Right),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            let mut game = choosing_game();
+            mouse(&mut game, kind, 22, 2);
+            assert_eq!(selected(&game), Difficulty::Medium, "{kind:?}");
+        }
+        for kind in [
+            MouseEventKind::Moved,
+            MouseEventKind::Drag(MouseButton::Left),
+            MouseEventKind::Drag(MouseButton::Right),
+        ] {
+            let mut game = choosing_game();
+            mouse(&mut game, kind, 22, 2);
+            assert_eq!(selected(&game), Difficulty::Hard, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn clicks_do_nothing_until_the_new_garden_has_been_drawn() {
+        let mut game = choosing_game();
+        click(&mut game, 2);
+        game.event_buffer.clear();
+
+        // the garden was already in the layout behind the start card
+        click(&mut game, 2);
+        game.update_board(Instant::now() + SWING_FALL);
+        let whacker = last_board(&game).whacker.unwrap();
+        assert_eq!((whacker.lift, whacker.impact), (1.0, None));
+        assert!(game.event_buffer.is_empty());
+
+        let layout = BoardLayout {
+            garden: Rect::new(0, 0, 30, 10),
+            ..BoardLayout::default()
+        };
+        game.layout_rx = watch::channel(layout).1;
+        click(&mut game, 2);
+        assert!(!landing(&mut game).hit);
+    }
+
+    #[test]
+    fn the_mouse_does_nothing_to_a_start_card_that_has_not_been_drawn_again() {
+        let mut game = choosing_game();
+        let layout = BoardLayout {
+            overlay: Some(Overlay::Won { score: 1 }),
+            ..game.layout_rx.borrow().clone()
+        };
+        game.layout_rx = watch::channel(layout).1;
+
+        mouse(&mut game, MouseEventKind::Moved, 22, 2);
+        assert_eq!(selected(&game), Difficulty::Medium);
+        click(&mut game, 22);
+        assert_eq!(selected(&game), Difficulty::Medium);
+    }
+
+    #[tokio::test]
+    async fn a_card_and_the_board_behind_it_are_sent_as_one_message() {
+        let mut game = waiting_game();
+        let (render_tx, mut render_rx) = mpsc::channel(8);
+        game.render_tx = render_tx;
+
+        game.update_game_display().await.unwrap();
+        game.update_game_display().await.unwrap(); // nothing new
+
+        let Ok(RenderMessage::Tick(messages)) = render_rx.try_recv() else {
+            panic!("expected everything from the tick");
+        };
+        assert!(matches!(
+            messages[..],
+            [
+                RenderMessage::Overlay(Some(Overlay::Start { .. })),
+                RenderMessage::Panel(_)
+            ]
+        ));
+        assert!(render_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn the_mouse_does_nothing_to_the_other_cards() {
+        for overlay in [
+            Overlay::LevelCleared { level: 1 },
+            Overlay::Won { score: 1 },
+            Overlay::Lost { level: 1, score: 1 },
+        ] {
+            let mut game = choosing_game();
+            game.show_overlay(overlay);
+            let layout = BoardLayout {
+                overlay: Some(overlay),
+                ..game.layout_rx.borrow().clone()
+            };
+            game.layout_rx = watch::channel(layout).1;
+
+            click(&mut game, 2);
+
+            assert_eq!(game.overlay, Some(overlay));
+            assert!(game.event_buffer.is_empty());
+        }
+    }
+
+    #[test]
+    fn the_spade_is_already_at_the_mouse_when_a_click_starts_the_game() {
+        let mut game = choosing_game();
+        click(&mut game, 2);
+        let garden = Rect::new(1, 1, 20, 10);
+        game.layout_rx = watch::channel(BoardLayout {
+            garden,
+            ..BoardLayout::default()
+        })
+        .1;
+
+        game.update_board(Instant::now());
+
+        let whacker = last_board(&game).whacker.unwrap();
+        assert_eq!(whacker.mouse, Position::new(2, 2));
+    }
+
+    #[test]
+    fn a_card_is_animated_while_it_is_up_and_not_after() {
+        let is_card = |message: &RenderMessage| matches!(message, RenderMessage::Card(_));
+        let mut game = choosing_game();
+
+        game.update_board(Instant::now() + Duration::from_millis(100));
+        assert!(game.panel_update_buffer.iter().any(is_card));
+
+        game.start_game(Difficulty::Easy);
+        game.panel_update_buffer.clear();
+        game.update_board(Instant::now() + Duration::from_millis(200));
+        assert!(!game.panel_update_buffer.iter().any(is_card));
+    }
+
     #[test]
     fn nothing_happens_behind_the_start_card() {
         let mut game = waiting_game();
@@ -598,7 +898,9 @@ mod tests {
         click(&mut game, 2);
         game.update_board(Instant::now() + Duration::from_secs(60));
 
-        assert!(game.panel_update_buffer.is_empty());
+        // only the card itself moves
+        let is_card = |message: &RenderMessage| matches!(message, RenderMessage::Card(_));
+        assert!(game.panel_update_buffer.iter().all(is_card));
         assert!(game.event_buffer.is_empty());
         assert_eq!(game.moles.len(), 8);
     }

@@ -1,8 +1,9 @@
 // GameDisplay - Owned by Renderer; takes a BoardSnapshot and draws it as text art
 
 use crate::animation::{
-    AIMED_DIRT, AIMED_GRASS, BLACK_EYE, FIRST_STAR_FRAME, INJURED_FUR, NUM_STARS, POINTS,
-    STAR_TURN, STARS, WHACKED_FACE, WHACKED_FUR, WINCING_FACE, WINCING_FUR,
+    AIMED_DIRT, AIMED_GRASS, BLACK_EYE, BLADE, BLADE_EDGE, BLADE_SHINE, FIRST_STAR_FRAME,
+    INJURED_FUR, NUM_STARS, POINTS, SHAFT, SNORE, STAR_TURN, STARS, WHACKED_FACE, WHACKED_FUR,
+    WINCING_FACE, WINCING_FUR,
 };
 use crate::message_format::{BoardLayout, BoardSnapshot, MoleLook};
 use crate::whacker_display;
@@ -13,10 +14,10 @@ use ratatui::{
     style::{Color, Style},
 };
 
-const GRASS: Color = Color::Indexed(82);
-const DIRT: Color = Color::Indexed(173);
-const FUR: Color = Color::Indexed(221);
-const FACE: Color = Color::Indexed(213);
+pub const GRASS: Color = Color::Indexed(82);
+pub const DIRT: Color = Color::Indexed(173);
+pub const FUR: Color = Color::Indexed(221);
+pub const FACE: Color = Color::Indexed(213);
 
 // Largest first. Rows are centered, one cell per character.
 // The last mound row is the opening (the widest row). The full mole
@@ -170,6 +171,10 @@ impl HoleArt {
         self.mound.last().unwrap().chars().count() as u16
     }
 
+    fn head_width(&self) -> u16 {
+        self.mole[0].chars().count() as u16
+    }
+
     fn height(&self) -> u16 {
         self.mole.len() as u16 + u16::from(!self.front.is_empty())
     }
@@ -193,12 +198,16 @@ impl HoleArt {
             MoleLook::Wincing => (WINCING_FUR, WINCING_FACE),
             MoleLook::Injured => (INJURED_FUR, FACE),
             MoleLook::Whacked { .. } => (WHACKED_FUR, WHACKED_FACE),
+            MoleLook::Blinking
+            | MoleLook::Asleep { .. }
+            | MoleLook::InSaucepan
+            | MoleLook::Smug => (FUR, FACE),
         };
         for (dy, row) in self.mole.iter().take(visible).rev().enumerate() {
             let row = with_expression(row, look);
             draw_row(buf, x, opening - dy as u16, &row, |c| match c {
                 '~' => BLACK_EYE,
-                'o' | '^' | 'ω' | '>' | '<' | 'O' | 'x' | 'U' => face,
+                'o' | '^' | 'ω' | '>' | '<' | 'O' | 'x' | 'U' | '-' | 'ò' | 'ó' | '¬' => face,
                 _ => fur,
             });
         }
@@ -218,6 +227,10 @@ fn with_expression(row: &str, look: MoleLook) -> String {
         MoleLook::Wincing => (['>', '<'], 'O'),
         MoleLook::Injured => (['o', '~'], 'ω'),
         MoleLook::Whacked { .. } => (['x', 'x'], 'U'),
+        MoleLook::Blinking => (['-', '-'], 'ω'),
+        MoleLook::Asleep { .. } => (['-', '-'], 'o'),
+        MoleLook::InSaucepan => (['ò', 'ó'], 'ω'),
+        MoleLook::Smug => (['¬', '¬'], 'ω'),
     };
     let mut eyes = eyes.into_iter();
     row.chars()
@@ -240,7 +253,7 @@ fn draw_send_off(
 ) {
     let x = hole.x + hole.width / 2;
     let head = Position::new(x, hole.y);
-    let mole_width = art.mole[0].chars().count() as f32;
+    let mole_width = f32::from(art.head_width());
     let radius = (mole_width / 2.0 + 2.0, 1.0 + f32::from(art.height()) / 12.0);
     if frame >= FIRST_STAR_FRAME {
         for star in 0..NUM_STARS {
@@ -254,7 +267,7 @@ fn draw_send_off(
 
     let text = format!("+{points}");
     let width = text.len() as u16;
-    if width <= garden.width {
+    if points > 0 && width <= garden.width {
         let left = x
             .saturating_sub(width / 2)
             .clamp(garden.x, garden.right() - width);
@@ -280,7 +293,12 @@ impl GameDisplay {
 
     // draw the board, returning where each hole ended up
     pub fn render(&self, frame: &mut Frame, area: Rect, snapshot: &BoardSnapshot) -> BoardLayout {
-        let area = area.intersection(frame.area());
+        self.draw(frame.buffer_mut(), area, snapshot)
+    }
+
+    // the same, for anything else with holes & moles in it
+    pub fn draw(&self, buf: &mut Buffer, area: Rect, snapshot: &BoardSnapshot) -> BoardLayout {
+        let area = area.intersection(buf.area);
         let mut layout = BoardLayout {
             garden: area,
             ..BoardLayout::default()
@@ -290,7 +308,6 @@ impl GameDisplay {
         }
         let (columns, rows) = board_size(snapshot);
         let art = HoleArt::for_space(area.width / columns, area.height / rows);
-        let buf = frame.buffer_mut();
         let radius = art.width() / 2;
         // Work in half cells for the staggered rows, rounding only at the end.
         let offset = |length: u16, half_cells: u16, count: u16| {
@@ -327,16 +344,59 @@ impl GameDisplay {
             whacker_display::draw(buf, area, whacker, art.width());
         }
         for (hole, &hole_area) in snapshot.holes.iter().zip(&layout.holes) {
-            if let MoleLook::Whacked { frame } = hole.mole_look {
-                draw_send_off(buf, area, hole_area, art, frame, snapshot.points_per_whack);
+            let visible = art.visible_lines(hole.mole_height) as u16;
+            let head = Rect {
+                x: hole_area.x + radius - art.head_width() / 2,
+                y: hole_area.y + art.mole.len() as u16 - visible,
+                width: art.head_width(),
+                height: visible,
+            };
+            match hole.mole_look {
+                MoleLook::Whacked { frame } => {
+                    draw_send_off(buf, area, hole_area, art, frame, snapshot.points_per_whack);
+                }
+                MoleLook::Asleep { frame } if visible > 0 => draw_snores(buf, area, head, frame),
+                MoleLook::InSaucepan if visible > 0 => draw_saucepan(buf, area, head),
+                _ => {}
             }
         }
         layout
     }
 }
 
+// Zs drifting up from a sleeping mole, one more with every frame
+fn draw_snores(buf: &mut Buffer, garden: Rect, head: Rect, frame: u32) {
+    for (i, z) in ['z', 'Z', 'z'].into_iter().take(frame as usize).enumerate() {
+        let i = i as u16;
+        let position = Position::new(head.x.wrapping_sub(2 + 2 * i), (head.y + 1).wrapping_sub(i));
+        if garden.contains(position) {
+            buf[position].set_char(z).set_fg(SNORE);
+        }
+    }
+}
+
+// a saucepan worn upside down between the ears, in the same steel as the spade
+fn draw_saucepan(buf: &mut Buffer, garden: Rect, head: Rect) {
+    let mut draw = |x: u16, rows_up: u16, symbol, color| {
+        let position = Position::new(x, head.y.wrapping_sub(rows_up));
+        if garden.contains(position) {
+            buf[position].set_char(symbol).set_fg(color);
+        }
+    };
+    let (left, right) = (head.x + 1, head.right() - 1);
+    for x in left..right {
+        draw(x, 1, '█', if x == left + 1 { BLADE_SHINE } else { BLADE });
+    }
+    for x in left + 1..right - 1 {
+        draw(x, 2, '▄', BLADE_EDGE);
+    }
+    for x in left.saturating_sub(head.width / 2)..left {
+        draw(x, 1, '▀', SHAFT);
+    }
+}
+
 // show which hole a click would land on
-fn light_up(buf: &mut Buffer, hole: Rect) {
+pub fn light_up(buf: &mut Buffer, hole: Rect) {
     for position in hole.positions() {
         let cell = &mut buf[position];
         match cell.fg {
@@ -662,6 +722,36 @@ mod tests {
             assert!(lines[6].contains(face), "{look:?}: {}", lines[6]);
             assert!(lines[1].matches("(o ^ o)").count() == 3, "others are fine");
         }
+    }
+
+    #[test]
+    fn the_start_screens_moles_are_told_apart_by_more_than_their_labels() {
+        for panel in [Rect::new(0, 0, 80, 10), Rect::new(0, 0, 60, 6)] {
+            let looks = [
+                MoleLook::Unhurt,
+                MoleLook::Blinking,
+                MoleLook::Asleep { frame: 1 },
+                MoleLook::Asleep { frame: 2 },
+                MoleLook::InSaucepan,
+                MoleLook::Smug,
+            ];
+            let pictures = looks.map(|look| {
+                let mut snapshot = board(1, |_| 1.0);
+                snapshot.holes[0].mole_look = look;
+                draw_buffer(panel, &snapshot)
+            });
+            for (i, picture) in pictures.iter().enumerate() {
+                assert!(!pictures[..i].contains(picture), "{:?}", looks[i]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_whacked_mole_worth_nothing_does_not_say_so() {
+        let mut snapshot = board(1, |_| 1.0);
+        snapshot.holes[0].mole_look = MoleLook::Whacked { frame: 0 };
+
+        assert_eq!(count(&draw(GARDEN, &snapshot), &['+']), 0);
     }
 
     #[test]
