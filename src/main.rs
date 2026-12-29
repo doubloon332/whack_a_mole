@@ -1,6 +1,7 @@
 // whack_a_mole - exploring async programming via the popular mole smashing pastime
 
 mod animation;
+mod card;
 mod config;
 mod game;
 mod game_board;
@@ -11,6 +12,7 @@ mod message_format;
 mod mole;
 mod overlay_display;
 mod renderer;
+mod scenery;
 mod thoughts;
 mod tracing_layer;
 mod whacker;

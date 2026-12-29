@@ -23,13 +23,15 @@ between tasks with locks.
 - `whacker.rs`: where the whacker is and how far through a swing. It's only for show; the Game
   decides hits at the click.
 - `whacker_display.rs`: draws the whacker (Bob's spade), the aiming mark, and sparks or dust.
-- `animation.rs`: every timing and color for the whacker and the moles' reactions.
+- `animation.rs`: every timing and color for the whacker, the moles' reactions and the cards.
 - `journal.rs`: turns game events into Journal text. `PanelKind::Status` is the Journal panel.
 - `thoughts.rs`: what's on Bob the gardener's mind, how far gone he is, and the settings for both.
 - `renderer.rs`: panels and the terminal. Draws only when there's something new.
 - `game_display.rs`: draws the garden. The only code that knows where holes are on screen.
-- `overlay_display.rs`: draws the card shown over the garden while the game waits for the player.
-  `Game::overlay` is the only record of which card is up; the moles only move while there isn't one.
+- `overlay_display.rs`: draws the start screen and the cards shown while the game waits for the
+  player. `Game::overlay` is the only record of which is up; the moles only move while there isn't one.
+- `card.rs`: how far a card has got with its animation. Like the whacker, it's only for show.
+- `scenery.rs`: signs, lettering, flowers and soil for the cards.
 - `config.rs`: difficulties, levels, moles, HP, damage, escapes and mole timings. Don't hard-code
   these anywhere else.
 - `main.rs`: starts the tasks. If one fails, it stops the rest so the terminal is always reset.
