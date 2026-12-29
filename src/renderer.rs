@@ -55,6 +55,7 @@ const THOUGHT_INDENT: &str = "  ";
 // Debug panel; the tasks' colors are with the rest of its settings, in tracing_layer.rs
 const TRACE_TIME_COLOR: Color = Color::DarkGray;
 const TASK_WIDTH: usize = 8; // of the longest name, to line up what they say
+const MIN_TRACE_WIDTH: usize = 12; // with less than this for the words, drop the time, then the task
 
 // how often to say how drawing is going
 const HEALTH_INTERVAL: Duration = Duration::from_secs(1);
@@ -211,21 +212,35 @@ pub struct Panel {
     pub border_color: ratatui::style::Color, // from ratatui::Color
 }
 
-// how the last second went, for the Debug panel
-#[derive(Debug, Default)]
+// how it's gone since the last report, for the Debug panel
+#[derive(Debug)]
 pub struct Health {
+    since: Instant,
     draws: u32,
     slowest: Duration,
     messages: u32,        // from Game & Journal
-    longest_queue: usize, // of those, counted as each was taken off the front
+    longest_queue: usize, // of those, at most
     has_news: bool,
 }
 
 impl Health {
-    // a message was taken off the queue, leaving this many behind it
-    pub fn received(&mut self, message: &RenderMessage, still_waiting: usize) {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            since: now,
+            draws: 0,
+            slowest: Duration::ZERO,
+            messages: 0,
+            longest_queue: 0,
+            has_news: false,
+        }
+    }
+
+    // A message was just taken off the queue, which is the only way it gets shorter, so counting then
+    // can't miss it at its longest. It may count one too many, if another has already taken its place.
+    pub fn received(&mut self, message: &RenderMessage, queue: &mpsc::Receiver<RenderMessage>) {
         self.messages += 1;
-        self.longest_queue = self.longest_queue.max(still_waiting + 1);
+        let was_waiting = (queue.len() + 1).min(queue.max_capacity());
+        self.longest_queue = self.longest_queue.max(was_waiting);
         self.has_news |= !is_only_a_card_moving(message);
     }
 
@@ -236,15 +251,15 @@ impl Health {
 
     // Sum up & start again. This line has to be drawn too, so say nothing if there's no other news, or
     // a game that's waiting for its player would keep itself busy and push its last lines out of view.
-    pub fn report(&mut self) {
-        let second = std::mem::take(self);
-        if second.has_news {
+    pub fn report(&mut self, now: Instant, queue: &mpsc::Receiver<RenderMessage>) {
+        let past = std::mem::replace(self, Self::new(now));
+        if past.has_news {
             tracing::info!(
-                draws = second.draws,
-                slowest_ms = second.slowest.as_secs_f64() * 1000.0,
-                messages = second.messages,
-                longest_queue = second.longest_queue,
-                "Last second:"
+                last_s = (now - past.since).as_secs_f64(), // more than one if something held it up
+                draws = past.draws,
+                slowest_ms = past.slowest.as_secs_f64() * 1000.0,
+                messages = past.messages,
+                longest_queue = past.longest_queue.max(queue.len()),
             );
         }
     }
@@ -291,7 +306,7 @@ impl Renderer {
             shutdown_rx: quit_rx,
             tick_duration: RENDER_TICK_DURATION_IN_MILLIS,
             screen: Screen::new(),
-            health: Health::default(),
+            health: Health::new(Instant::now()),
         }
     }
 
@@ -305,8 +320,9 @@ impl Renderer {
         let mut interval = time::interval(Duration::from_millis(self.tick_duration));
         // ticks are skipped while there's nothing to draw, so don't try to catch up on them
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        // never less than a second apart, as that's what the report says
-        let mut health_interval = time::interval(HEALTH_INTERVAL);
+        // an ordinary interval would start with a tick right away, before there's anything to report
+        let mut health_interval =
+            time::interval_at(time::Instant::now() + HEALTH_INTERVAL, HEALTH_INTERVAL);
         health_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         tracing::debug!(
@@ -319,9 +335,9 @@ impl Renderer {
             tokio::select! {
                 _ = interval.tick(), if self.screen.needs_draw() => self.draw()?,
                 _ = self.shutdown_rx.changed() => break,
-                _ = health_interval.tick() => self.health.report(),
+                _ = health_interval.tick() => self.health.report(Instant::now(), &self.render_rx),
                 Some(msg) = self.render_rx.recv() => {
-                    self.health.received(&msg, self.render_rx.len());
+                    self.health.received(&msg, &self.render_rx);
                     self.screen.apply(msg);
                 }
                 Some(msg) = self.trace_rx.recv() => self.screen.apply(msg),
@@ -341,7 +357,7 @@ impl Renderer {
 }
 
 // tell Game where everything is now, if anything moved
-fn send_layout(layout_tx: &watch::Sender<BoardLayout>, layout: BoardLayout) {
+pub fn send_layout(layout_tx: &watch::Sender<BoardLayout>, layout: BoardLayout) {
     let holes = layout.holes.len();
     let overlay = layout.overlay;
     let mut is_new_view = false;
@@ -502,16 +518,20 @@ fn newest_lines(entries: &VecDeque<TextEntry>, width: u16, height: u16) -> Vec<L
     lines
 }
 
-// a trace, after its time & task, with any line that has to wrap kept clear of them
+// A trace, after its time & task, with any line that has to wrap kept clear of them. A narrow panel
+// drops the time, and then the task, to leave room for what happened.
 fn trace_lines(tag: &TraceTag, text: &str, width: usize) -> Vec<Line<'static>> {
     let time = format!("{} ", tag.time);
     let task = format!("{:TASK_WIDTH$} ", tag.task);
-    let indent = time.len() + task.len();
     let mut start = vec![
         Span::styled(time, Style::default().fg(TRACE_TIME_COLOR)),
         Span::styled(task, Style::default().fg(tag.color).bold()),
     ];
-    wrap(text, width.saturating_sub(indent))
+    let mut indent: usize = start.iter().map(Span::width).sum();
+    while !start.is_empty() && width < indent + MIN_TRACE_WIDTH {
+        indent -= start.remove(0).width();
+    }
+    wrap(text, width - indent)
         .into_iter()
         .map(|line| {
             let mut spans = std::mem::replace(&mut start, vec![Span::raw(" ".repeat(indent))]);
@@ -978,37 +998,73 @@ mod tests {
     }
 
     #[test]
-    fn the_health_line_sums_up_one_second() {
+    fn the_health_line_sums_up_the_time_since_the_last_one() {
         let millis = Duration::from_millis;
         let board = || RenderMessage::Tick(vec![RenderMessage::Overlay(None)]);
+        let (tx, mut queue) = mpsc::channel(5);
+        let now = Instant::now();
         let mut listener = Listener::new();
-        let mut health = Health::default();
-        for still_waiting in [2, 1, 0] {
-            health.received(&board(), still_waiting);
+        let mut health = Health::new(now);
+        for _ in 0..3 {
+            tx.try_send(board()).unwrap();
+        }
+        while let Ok(message) = queue.try_recv() {
+            health.received(&message, &queue);
         }
         health.drew(millis(3));
         health.drew(millis(1));
-        health.report();
+        let now = now + millis(1000);
+        health.report(now, &queue);
         assert_eq!(
             listener.lines(),
-            ["RENDERER Last second: 2 draws, slowest 3.0ms, 3 messages, queue ≤ 3"]
+            ["RENDERER Last 1.0s: 2 draws, slowest 3.0ms, 3 messages, queue ≤ 3"]
         );
 
-        // the next second starts from nothing
-        health.received(&board(), 0);
+        // the next one starts from nothing, and says so if something held it up
+        health.received(&board(), &queue);
         health.drew(millis(1));
-        health.report();
+        let now = now + millis(3400);
+        health.report(now, &queue);
         assert_eq!(
             listener.lines(),
-            ["RENDERER Last second: 1 draw, slowest 1.0ms, 1 message, queue ≤ 1"]
+            ["RENDERER Last 3.4s: 1 draw, slowest 1.0ms, 1 message, queue ≤ 1"]
         );
 
         // drawing that line isn't news, and nor is a card that's only passing the time
         let card = RenderMessage::Card(CardSnapshot::default());
-        health.received(&RenderMessage::Tick(vec![card]), 0);
+        health.received(&RenderMessage::Tick(vec![card]), &queue);
         health.drew(millis(1));
-        health.report();
+        health.report(now + millis(1000), &queue);
         assert_eq!(listener.lines(), [""; 0]);
+    }
+
+    #[test]
+    fn the_queue_was_never_longer_than_the_health_line_says() {
+        let (tx, mut queue) = mpsc::channel(2);
+        let send = || tx.try_send(RenderMessage::Resize).unwrap();
+        let now = Instant::now();
+        let mut listener = Listener::new();
+        let mut health = Health::new(now);
+        let mut said = |health: &mut Health, queue: &mpsc::Receiver<RenderMessage>| {
+            health.report(now, queue);
+            let line = listener.lines().remove(0);
+            line.rsplit(", ").next().unwrap().to_string()
+        };
+
+        // a slot can be filled again before the queue is counted, but there are only two
+        send();
+        send();
+        let message = queue.try_recv().unwrap();
+        send();
+        health.received(&message, &queue);
+        assert_eq!(said(&mut health, &queue), "queue ≤ 2");
+
+        // some may have arrived since the last message was taken
+        while queue.try_recv().is_ok() {}
+        health.received(&message, &queue);
+        send();
+        send();
+        assert_eq!(said(&mut health, &queue), "queue ≤ 2");
     }
 
     #[test]
@@ -1063,6 +1119,27 @@ mod tests {
                 "                hole there",
             ]
         );
+    }
+
+    #[test]
+    fn a_narrow_panel_gives_up_the_time_and_then_the_name_to_keep_a_trace_readable() {
+        let tag = TraceTag {
+            time: "31.482".into(),
+            task: "GAME",
+            color: Color::Green,
+        };
+        let entry = TextEntry::trace(tag, "Click 2,2 → no hole there");
+        for (width, expected) in [
+            (24, ["GAME     Click 2,2 → no", "         hole there"]),
+            (18, ["Click 2,2 → no", "hole there"]),
+        ] {
+            let lines: Vec<String> = entry_lines(&entry, width)
+                .iter()
+                .map(Line::to_string)
+                .collect();
+
+            assert_eq!(lines, expected, "{width} columns");
+        }
     }
 
     #[test]

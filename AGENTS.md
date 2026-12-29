@@ -50,7 +50,8 @@ The Renderer must never wait on Game or Journal, or the bounded channels could d
 ## Tracing
 
 The Debug panel is a running story of what the tasks decide and why, and what they tell each other.
-Everything traced also goes to `logs/mole_trace.log`.
+Everything traced also goes to `logs/mole_trace.log`, which never drops a line: if its backlog is full,
+the tasks wait for the disk.
 
 - `info!` is for what's worth a line while playing, `debug!` for details and setup, and `trace!` for
   anything as frequent as mouse moves. Only `info!` and above reach the panel, from the modules listed
@@ -61,7 +62,8 @@ Everything traced also goes to `logs/mole_trace.log`.
 - Only trace what was measured or decided right there, and keep lines within 62 characters, which is
   what fits an 80x24 terminal.
 - Every line makes the Renderer draw again, so never trace each tick or draw. The Renderer counts them
-  in `Health` and sums up once a second, unless nothing has happened but a card moving.
+  in `Health` and sums up about once a second, giving the time it really covers, unless nothing has
+  happened but a card moving. `queue ≤ 3` is the most messages that can have been waiting for it.
 - Tracing must never change the game. Work out values inside the macro, so they cost nothing when nobody
   is listening, as in a play test.
 - To test what reaches the panel, use `tracing_layer::testing::Listener`.

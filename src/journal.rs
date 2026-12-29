@@ -74,12 +74,7 @@ impl Journal {
                 // A queued restart cancels even a song line due on this tick.
                 biased;
                 event = self.event_rx.recv() => match event {
-                    Some(event) => {
-                        let now = Instant::now();
-                        let ops = self.write_up(&event, now);
-                        self.trace_event(&event, ops.len(), now);
-                        ops
-                    }
+                    Some(event) => self.receive(&event, Instant::now()),
                     None => return,
                 },
                 // the time is worked out even when there's no thought to wait for
@@ -94,6 +89,25 @@ impl Journal {
                     return;
                 }
             }
+        }
+    }
+
+    fn receive(&mut self, event: &GameEvent, now: Instant) -> Vec<TextPanelOp> {
+        let ops = self.write_up(event, now);
+        self.trace_event(event, ops.len(), now);
+        ops
+    }
+
+    // what run() would have done by now, for tests that keep their own time
+    #[cfg(test)]
+    pub async fn catch_up(&mut self, now: Instant) {
+        let mut ops = vec![];
+        while let Ok(event) = self.event_rx.try_recv() {
+            ops.extend(self.receive(&event, now));
+        }
+        ops.extend(self.think(now).map(TextPanelOp::Append));
+        for op in ops {
+            self.send(op).await.unwrap();
         }
     }
 

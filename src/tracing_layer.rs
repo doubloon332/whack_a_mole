@@ -175,6 +175,7 @@ fn phrase(field: &str, value: String) -> (&'static str, String) {
         "hp_left" => (", ", format!("{value} HP left")),
         "untouched" if value == "true" => (", ", "untouched".into()),
         "untouched" => (", ", "hit but not whacked".into()),
+        "last_s" => (", ", format!("last {value}s:")),
         "longest_queue" => (", ", format!("queue ≤ {value}")),
         "draws" | "messages" | "moles" | "holes" | "escapes" | "escapes_allowed" | "to_whack"
         | "waiting" | "lines_left" => (", ", amount(field, &value)),
@@ -274,8 +275,9 @@ mod tests {
     use super::testing::{Listener, line};
     use super::*;
     use crate::game::{GAME_TICK_DURATION_IN_MILLIS, Game};
-    use crate::message_format::{BoardLayout, GameEvent, Overlay};
-    use crate::renderer::{Health, Screen};
+    use crate::journal::Journal;
+    use crate::message_format::{BoardLayout, Overlay};
+    use crate::renderer::{Health, Screen, send_layout};
     use crossterm::event::{Event, KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use rand::SeedableRng;
     use rand::rngs::SmallRng;
@@ -294,15 +296,15 @@ mod tests {
 
         tracing::info!(target: "whack_a_mole::mole", mole = "Diana", from = "Up", to = "Sinking",
             up_for_s = 2.1234, untouched = true);
-        tracing::info!(target: "whack_a_mole::renderer", draws = 1, slowest_ms = 1.84,
-            longest_queue = 2, "Last second:");
+        tracing::info!(target: "whack_a_mole::renderer", last_s = 1.02, draws = 1, slowest_ms = 1.84,
+            longest_queue = 2);
         tracing::info!(target: "whack_a_mole::game", some_new_field = 3, "Something new");
 
         assert_eq!(
             listener.lines(),
             [
                 "MOLE Diana Up → Sinking, up for 2.1s, untouched",
-                "RENDERER Last second: 1 draw, slowest 1.8ms, queue ≤ 2",
+                "RENDERER Last 1.0s: 1 draw, slowest 1.8ms, queue ≤ 2",
                 "GAME Something new, some new field 3",
             ]
         );
@@ -340,16 +342,16 @@ mod tests {
         assert_eq!(listener.lines(), [""; 0]);
     }
 
-    // a real game & its drawing on a simulated clock, with somebody reading the Debug panel
+    // a real game, Journal & drawing on a simulated clock, with somebody reading the Debug panel
     struct Play {
         game: Game,
+        journal: Journal,
         screen: Screen,
         health: Health,
         terminal: Terminal<TestBackend>,
         now: Instant,
         ticks: u32,
         render_rx: mpsc::Receiver<RenderMessage>,
-        event_rx: mpsc::Receiver<GameEvent>,
         layout_tx: watch::Sender<BoardLayout>,
         listener: Listener,
     }
@@ -363,17 +365,18 @@ mod tests {
             let (shutdown_tx, _) = watch::channel(false);
             let now = Instant::now();
             let rng = SmallRng::seed_from_u64(1);
+            let journal = Journal::new(event_rx, render_tx.clone());
             let mut game = Game::new(render_tx, event_tx, layout_rx, shutdown_tx, now, rng);
             game.init(now);
             Self {
                 game,
+                journal,
                 screen: Screen::new(),
-                health: Health::default(),
+                health: Health::new(now),
                 terminal: Terminal::new(TestBackend::new(80, 24)).unwrap(),
                 now,
                 ticks: 0,
                 render_rx,
-                event_rx,
                 layout_tx,
                 listener,
             }
@@ -384,13 +387,13 @@ mod tests {
             self.now += TICK;
             self.ticks += 1;
             self.game.tick(self.now).await.unwrap();
-            while self.event_rx.try_recv().is_ok() {}
+            self.journal.catch_up(self.now).await;
             while let Ok(message) = self.render_rx.try_recv() {
-                self.health.received(&message, self.render_rx.len());
+                self.health.received(&message, &self.render_rx);
                 self.screen.apply(message);
             }
             if self.ticks.is_multiple_of(TICKS_PER_SECOND) {
-                self.health.report();
+                self.health.report(self.now, &self.render_rx);
             }
             let mut lines = vec![];
             while let Ok(message) = self.listener.trace_rx.try_recv() {
@@ -399,7 +402,7 @@ mod tests {
             }
             if self.screen.needs_draw() {
                 let layout = self.screen.draw(&mut self.terminal).unwrap();
-                self.layout_tx.send_replace(layout);
+                send_layout(&self.layout_tx, layout);
                 self.health.drew(Duration::from_millis(1));
             }
             lines
@@ -485,10 +488,16 @@ mod tests {
             "→ hit, 50 HP left",
             "→ whacked",
             "Level 1 cleared → show card, moles paused",
-            "Last second:",
+            "MoleWhacked received",
+            "Thoughts paused until the next level",
+            "New card drawn, layout sent to Game",
+            "Last 1.0s:",
         ] {
             assert!(lines.iter().any(|line| line.contains(words)), "no {words}");
         }
+
+        // and then nobody has anything to say until the player moves on
+        assert_eq!(play.seconds(30).await, [""; 0]);
     }
 
     #[tokio::test]
@@ -508,8 +517,9 @@ mod tests {
         let mut play = Play::new();
         play.seconds(2).await;
         // nothing more from the Game, not even its card
-        play.health.received(&RenderMessage::Resize, 0);
-        play.health.report();
+        play.health
+            .received(&RenderMessage::Resize, &play.render_rx);
+        play.health.report(play.now, &play.render_rx);
         let mut lines = 0;
         let mut draws = 0;
         for _ in 0..10 {
@@ -518,11 +528,12 @@ mod tests {
                 lines += 1;
             }
             if play.screen.needs_draw() {
-                play.screen.draw(&mut play.terminal).unwrap();
+                let layout = play.screen.draw(&mut play.terminal).unwrap();
+                send_layout(&play.layout_tx, layout);
                 play.health.drew(TICK);
                 draws += 1;
             }
-            play.health.report();
+            play.health.report(play.now, &play.render_rx);
         }
 
         assert_eq!((lines, draws), (1, 1));
@@ -550,8 +561,11 @@ mod tests {
             next_in_s = 13.94, "Picked a thought");
         tracing::info!(target: "whack_a_mole::journal", waiting = 10, lines = 1,
             "LevelStarted received");
-        tracing::info!(target: "whack_a_mole::renderer", draws = 60, slowest_ms = 16.82,
-            messages = 62, longest_queue = 2, "Last second:");
+        // a full queue and a slow draw, in an ordinary second and after a long hold-up
+        for last_s in [1.0, 10.0] {
+            tracing::info!(target: "whack_a_mole::renderer", last_s, draws = 59, slowest_ms = 100.0,
+                messages = 65, longest_queue = 32);
+        }
 
         let mut screen = Screen::new();
         let mut count = 0;

@@ -36,6 +36,7 @@ pub struct Mole {
     pub stage_ends_at: Instant,
     pub height: f32, // how far out of the hole the mole is, 0.0 (hidden) to 1.0 (fully up)
     pub last_hit_at: Option<Instant>,
+    pub was_hit_this_time: bool, // since it last started to rise; only for the Debug panel
     pub is_injured: bool,
     pub has_saucepan: bool, // on its head
     pub saucepan_lost_at: Option<Instant>,
@@ -67,6 +68,7 @@ impl Mole {
             timings,
             height: 0.0,
             last_hit_at: None,
+            was_hit_this_time: false,
             is_injured: false,
             has_saucepan: config.has_saucepans,
             saucepan_lost_at: None,
@@ -82,6 +84,7 @@ impl Mole {
     pub fn hit(&mut self, damage: u32, now: Instant) {
         self.hp = self.hp.saturating_sub(damage);
         self.last_hit_at = Some(now);
+        self.was_hit_this_time = true;
         if self.has_saucepan {
             self.has_saucepan = false;
             self.saucepan_lost_at = Some(now);
@@ -154,6 +157,9 @@ impl Mole {
             }
         };
         self.trace_next_stage(stage, duration);
+        if stage == MoleStage::Rising {
+            self.was_hit_this_time = false;
+        }
         self.stage = stage;
         self.stage_started_at = self.stage_ends_at;
         self.stage_ends_at += duration;
@@ -174,15 +180,9 @@ impl Mole {
                 from = ?self.stage,
                 to = ?next,
                 up_for_s = (self.stage_ends_at - self.stage_started_at).as_secs_f64(),
-                untouched = !self.was_hit_since_rising(),
+                untouched = !self.was_hit_this_time,
             );
         }
-    }
-
-    // only for a mole that's up
-    fn was_hit_since_rising(&self) -> bool {
-        self.last_hit_at
-            .is_some_and(|hit_at| hit_at + self.timings.rise >= self.stage_started_at)
     }
 
     fn height_at(&self, now: Instant) -> f32 {
@@ -508,6 +508,36 @@ mod tests {
             mole.update(mole.stage_ends_at);
             assert_eq!((mole.stage, listener.lines().len()), (MoleStage::Rising, 0));
         }
+    }
+
+    #[test]
+    fn a_hit_only_counts_for_the_stay_it_happened_in_however_late_the_update() {
+        let second = Duration::from_secs(1);
+        let mut mole = mole_after(MoleStage::Rising);
+        mole.name = "Diana".into();
+        mole.stage_ends_at = mole.stage_started_at + second;
+        mole.timings = MoleTimings {
+            down: second..=second,
+            rise: second,
+            up: second..=second,
+            sink: second,
+        };
+        // The Game was stuck, so by now it's due to be up for the second time. The player still saw it
+        // up for the first, so that's when it was hit.
+        let next_stay = mole.stage_started_at + second * 4;
+        mole.hit(50, next_stay + second / 2);
+        let mut listener = Listener::new();
+
+        mole.update(next_stay + second * 6);
+
+        assert_eq!(
+            listener.lines(),
+            [
+                "MOLE Diana Up → Sinking, up for 1.0s, hit but not whacked",
+                "MOLE Diana Up → Sinking, up for 1.0s, untouched",
+                "MOLE Diana Up → Sinking, up for 1.0s, untouched",
+            ]
+        );
     }
 
     // a mole that has just finished a stage
