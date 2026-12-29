@@ -36,7 +36,7 @@ pub struct Table {
     layout_tx: watch::Sender<BoardLayout>,
     shutdown_rx: watch::Receiver<bool>,
     skips_pictures: bool,
-    // the holes with one & how much of its mole was showing, or None to draw again whatever happens
+    // what saucepans() was when last drawn, or None to draw again whatever happens
     drawn_saucepans: Option<Vec<(usize, u16)>>,
 }
 
@@ -85,18 +85,20 @@ impl Table {
     }
 
     // whether there's been a card up, which also covers new levels, or a saucepan has moved
-    fn layout_is_out_of_date(&mut self) -> bool {
+    fn layout_is_out_of_date(&self) -> bool {
+        let has_card = self.overlay().is_some() || self.layout().overlay.is_some();
+        has_card || self.drawn_saucepans != Some(self.saucepans())
+    }
+
+    // the holes with one & how much of its mole would show, going by where the holes were last drawn
+    fn saucepans(&self) -> Vec<(usize, u16)> {
         let layout = self.layout();
-        let has_card = self.overlay().is_some() || layout.overlay.is_some();
         let holes = self.board().holes.iter().zip(&layout.holes);
-        let saucepans = holes
+        holes
             .enumerate()
             .filter(|(_, (hole, _))| hole.mole_look == MoleLook::InSaucepan)
             .map(|(i, (hole, &area))| (i, lines_showing(hole.mole_height, area)))
-            .collect();
-        drop(layout);
-        let old_saucepans = self.drawn_saucepans.replace(saucepans);
-        has_card || self.drawn_saucepans != old_saucepans
+            .collect()
     }
 
     // let one tick of the game go by & draw it, returning what happened
@@ -115,6 +117,8 @@ impl Table {
                 .draw(&mut self.terminal)
                 .expect("a pretend terminal always works");
             self.layout_tx.send_replace(layout);
+            // only now, as the holes may have changed size
+            self.drawn_saucepans = Some(self.saucepans());
         }
         iter::from_fn(|| self.event_rx.try_recv().ok()).collect()
     }
@@ -341,13 +345,21 @@ mod tests {
             Table::new(1, 80, 24).await.skipping_pictures(),
         ];
         for tick in 0..2000 {
+            // swapping back & forth quickly enough to catch saucepans at every height
+            let new_size = match tick {
+                600..1400 if tick % 6 == 0 => Some((110, 34)),
+                600..1400 if tick % 6 == 3 => Some((80, 24)),
+                1400 => Some((160, 50)),
+                _ => None,
+            };
             let mut seen = vec![];
             for table in &mut tables {
+                if let Some((width, height)) = new_size {
+                    table.resize(width, height);
+                }
                 match tick {
                     10 => table.press(KeyCode::Char('3')),
                     20 => table.press(KeyCode::Enter),
-                    1000 => table.resize(120, 40),
-                    1500 => table.resize(160, 50),
                     _ if tick % 15 == 0 && table.overlay().is_none() => {
                         let is_up = |hole: &HoleSnapshot| hole.mole_height > 0.5;
                         let up = table.board().holes.iter().position(is_up);
