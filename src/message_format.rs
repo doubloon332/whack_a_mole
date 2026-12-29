@@ -4,6 +4,7 @@ use crate::animation::SPADE_ENTRY;
 use crate::config::Difficulty;
 
 use ratatui::layout::{Position, Rect};
+use ratatui::style::Color;
 
 use std::collections::VecDeque;
 use std::mem::discriminant;
@@ -131,6 +132,7 @@ pub enum PanelContent {
 pub struct TextEntry {
     pub text: String,
     pub style: TextStyle,
+    pub tag: Option<TraceTag>, // only on traces
 }
 
 impl TextEntry {
@@ -138,6 +140,14 @@ impl TextEntry {
         Self {
             text: text.into(),
             style,
+            tag: None,
+        }
+    }
+
+    pub fn trace(tag: TraceTag, text: impl Into<String>) -> Self {
+        Self {
+            tag: Some(tag),
+            ..Self::plain(text)
         }
     }
 
@@ -148,6 +158,14 @@ impl TextEntry {
     pub fn thought(text: impl Into<String>) -> Self {
         Self::new(TextStyle::Thought, text)
     }
+}
+
+// when a trace was written and by which task, shown in front of it
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceTag {
+    pub time: String,
+    pub task: &'static str,
+    pub color: Color,
 }
 
 // what kind of writing an entry is; Renderer decides how each kind looks

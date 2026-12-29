@@ -14,7 +14,7 @@ between tasks with locks.
 | Game | Journal | `GameEvent`: what happened | bounded mpsc |
 | Journal | Renderer | `RenderMessage`: text for the Journal panel | clone of Game's sender |
 | Renderer | Game | `BoardLayout`: where the Garden and its holes were drawn | watch (only the latest matters) |
-| TracingLayer | Renderer | `RenderMessage`: text for the Debug panel | unbounded mpsc |
+| TracingLayer | Renderer | `RenderMessage`: a line for the Debug panel, tagged with its time and task | unbounded mpsc |
 | Game | Renderer | shutdown | watch |
 | Play test bots | Report | `Finding`: a finished game or a broken rule | bounded mpsc |
 
@@ -37,6 +37,8 @@ between tasks with locks.
 - `scenery.rs`: signs, lettering, flowers and soil for the cards.
 - `config.rs`: difficulties, levels, garden shapes, moles, HP, damage, escapes and mole timings. Don't
   hard-code these anywhere else.
+- `tracing_layer.rs`: turns traces into the Debug panel's lines. `PANEL_SOURCES` at the top sets what
+  reaches the panel, and each task's color. See Tracing below.
 - `playtest/`: bots that play the real game on a simulated clock, run with
   `cargo run --release -- playtest`. `hunters.rs` looks for bugs, `players.rs` measures how hard the game
   is, `table.rs` is what they play on, and `report.rs` sums up what they found.
@@ -44,6 +46,25 @@ between tasks with locks.
 - `message_format.rs`: all message types. Other work depends on these, so say so if you change one.
 
 The Renderer must never wait on Game or Journal, or the bounded channels could deadlock.
+
+## Tracing
+
+The Debug panel is a running story of what the tasks decide and why, and what they tell each other.
+Everything traced also goes to `logs/mole_trace.log`.
+
+- `info!` is for what's worth a line while playing, `debug!` for details and setup, and `trace!` for
+  anything as frequent as mouse moves. Only `info!` and above reach the panel, from the modules listed
+  in `PANEL_SOURCES`.
+- Give values as fields, not inside the message: `phrase()` in `tracing_layer.rs` decides how each one
+  reads. End a field's name with `_s` or `_ms` to show its unit. A span's fields start every line traced
+  inside it, as in `Click 24,8 → …`.
+- Only trace what was measured or decided right there, and keep lines within 62 characters, which is
+  what fits an 80x24 terminal.
+- Every line makes the Renderer draw again, so never trace each tick or draw. The Renderer counts them
+  in `Health` and sums up once a second, unless nothing has happened but a card moving.
+- Tracing must never change the game. Work out values inside the macro, so they cost nothing when nobody
+  is listening, as in a play test.
+- To test what reaches the panel, use `tracing_layer::testing::Listener`.
 
 ## Code style
 

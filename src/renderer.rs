@@ -3,7 +3,7 @@
 use crate::game_display::GameDisplay;
 use crate::message_format::{
     BoardLayout, BoardSnapshot, CardSnapshot, GamePanelOp, Overlay, PanelContent, PanelKind,
-    PanelOps, RenderMessage, TextEntry, TextPanelOp, TextStyle, is_same_card,
+    PanelOps, RenderMessage, TextEntry, TextPanelOp, TextStyle, TraceTag, is_same_card,
 };
 use crate::overlay_display;
 
@@ -25,7 +25,7 @@ use ratatui::{
 
 use std::collections::VecDeque;
 use std::io::stdout;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // a little less than 60fps
 const RENDER_TICK_DURATION_IN_MILLIS: u64 = 17;
@@ -51,6 +51,13 @@ const WON_COLOR: Color = Color::LightMagenta;
 const LOST_COLOR: Color = Color::LightRed;
 const THOUGHT_COLOR: Color = Color::Yellow;
 const THOUGHT_INDENT: &str = "  ";
+
+// Debug panel; the tasks' colors are with the rest of its settings, in tracing_layer.rs
+const TRACE_TIME_COLOR: Color = Color::DarkGray;
+const TASK_WIDTH: usize = 8; // of the longest name, to line up what they say
+
+// how often to say how drawing is going
+const HEALTH_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 // screen layout
@@ -204,6 +211,55 @@ pub struct Panel {
     pub border_color: ratatui::style::Color, // from ratatui::Color
 }
 
+// how the last second went, for the Debug panel
+#[derive(Debug, Default)]
+pub struct Health {
+    draws: u32,
+    slowest: Duration,
+    messages: u32,        // from Game & Journal
+    longest_queue: usize, // of those, counted as each was taken off the front
+    has_news: bool,
+}
+
+impl Health {
+    // a message was taken off the queue, leaving this many behind it
+    pub fn received(&mut self, message: &RenderMessage, still_waiting: usize) {
+        self.messages += 1;
+        self.longest_queue = self.longest_queue.max(still_waiting + 1);
+        self.has_news |= !is_only_a_card_moving(message);
+    }
+
+    pub fn drew(&mut self, took: Duration) {
+        self.draws += 1;
+        self.slowest = self.slowest.max(took);
+    }
+
+    // Sum up & start again. This line has to be drawn too, so say nothing if there's no other news, or
+    // a game that's waiting for its player would keep itself busy and push its last lines out of view.
+    pub fn report(&mut self) {
+        let second = std::mem::take(self);
+        if second.has_news {
+            tracing::info!(
+                draws = second.draws,
+                slowest_ms = second.slowest.as_secs_f64() * 1000.0,
+                messages = second.messages,
+                longest_queue = second.longest_queue,
+                "Last second:"
+            );
+        }
+    }
+}
+
+// cards never quite stop moving while they wait for the player
+fn is_only_a_card_moving(message: &RenderMessage) -> bool {
+    match message {
+        RenderMessage::Tick(messages) => messages
+            .iter()
+            .all(|message| matches!(message, RenderMessage::Card(_))),
+        _ => false,
+    }
+}
+
 #[derive(Debug)]
 pub struct Renderer {
     terminal: ratatui::DefaultTerminal, // terminal object with Backend generic
@@ -213,6 +269,7 @@ pub struct Renderer {
     shutdown_rx: watch::Receiver<bool>,
     tick_duration: u64,
     screen: Screen,
+    health: Health,
 }
 impl Renderer {
     // display setup - clear screen & set terminal
@@ -234,6 +291,7 @@ impl Renderer {
             shutdown_rx: quit_rx,
             tick_duration: RENDER_TICK_DURATION_IN_MILLIS,
             screen: Screen::new(),
+            health: Health::default(),
         }
     }
 
@@ -247,8 +305,11 @@ impl Renderer {
         let mut interval = time::interval(Duration::from_millis(self.tick_duration));
         // ticks are skipped while there's nothing to draw, so don't try to catch up on them
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        // never less than a second apart, as that's what the report says
+        let mut health_interval = time::interval(HEALTH_INTERVAL);
+        health_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
-        tracing::info!(
+        tracing::debug!(
             "Entered Renderer::recv_panel_updates() with tick interval {}ms",
             self.tick_duration
         );
@@ -258,7 +319,11 @@ impl Renderer {
             tokio::select! {
                 _ = interval.tick(), if self.screen.needs_draw() => self.draw()?,
                 _ = self.shutdown_rx.changed() => break,
-                Some(msg) = self.render_rx.recv() => self.screen.apply(msg),
+                _ = health_interval.tick() => self.health.report(),
+                Some(msg) = self.render_rx.recv() => {
+                    self.health.received(&msg, self.render_rx.len());
+                    self.screen.apply(msg);
+                }
                 Some(msg) = self.trace_rx.recv() => self.screen.apply(msg),
             }
         }
@@ -267,13 +332,29 @@ impl Renderer {
 
     // draw the current screen as supplied by render(), telling Game if any holes moved
     pub fn draw(&mut self) -> std::io::Result<()> {
+        let started_at = Instant::now();
         let layout = self.screen.draw(&mut self.terminal)?;
-        self.layout_tx.send_if_modified(|current| {
-            let changed = *current != layout;
-            *current = layout;
-            changed
-        });
+        self.health.drew(started_at.elapsed());
+        send_layout(&self.layout_tx, layout);
         Ok(())
+    }
+}
+
+// tell Game where everything is now, if anything moved
+fn send_layout(layout_tx: &watch::Sender<BoardLayout>, layout: BoardLayout) {
+    let holes = layout.holes.len();
+    let overlay = layout.overlay;
+    let mut is_new_view = false;
+    layout_tx.send_if_modified(|current| {
+        let changed = *current != layout;
+        is_new_view = !is_same_card(current.overlay, overlay) || current.holes != layout.holes;
+        *current = layout;
+        changed
+    });
+    // saucepans move all the time, which isn't worth a line
+    if is_new_view {
+        let view = if overlay.is_some() { "card" } else { "garden" };
+        tracing::info!(holes, "New {view} drawn, layout sent to Game");
     }
 }
 // terminal teardown
@@ -421,8 +502,30 @@ fn newest_lines(entries: &VecDeque<TextEntry>, width: u16, height: u16) -> Vec<L
     lines
 }
 
+// a trace, after its time & task, with any line that has to wrap kept clear of them
+fn trace_lines(tag: &TraceTag, text: &str, width: usize) -> Vec<Line<'static>> {
+    let time = format!("{} ", tag.time);
+    let task = format!("{:TASK_WIDTH$} ", tag.task);
+    let indent = time.len() + task.len();
+    let mut start = vec![
+        Span::styled(time, Style::default().fg(TRACE_TIME_COLOR)),
+        Span::styled(task, Style::default().fg(tag.color).bold()),
+    ];
+    wrap(text, width.saturating_sub(indent))
+        .into_iter()
+        .map(|line| {
+            let mut spans = std::mem::replace(&mut start, vec![Span::raw(" ".repeat(indent))]);
+            spans.push(Span::raw(line));
+            Line::from(spans)
+        })
+        .collect()
+}
+
 // one entry, styled & wrapped with every line indented alike
 fn entry_lines(entry: &TextEntry, width: usize) -> Vec<Line<'static>> {
+    if let Some(tag) = &entry.tag {
+        return trace_lines(tag, &entry.text, width);
+    }
     let (indent, style) = match entry.style {
         TextStyle::Plain => ("", Style::default()),
         TextStyle::Level => ("", Style::default().fg(LEVEL_COLOR).bold()),
@@ -475,6 +578,7 @@ mod tests {
     use super::*;
     use crate::config::Difficulty;
     use crate::message_format::{HoleSnapshot, PanelUpdate};
+    use crate::tracing_layer::testing::Listener;
     use ratatui::{backend::TestBackend, layout::Rect, style::Modifier};
     use std::collections::HashSet;
 
@@ -871,6 +975,94 @@ mod tests {
                 draw_lines_at(&screen, width, height);
             }
         }
+    }
+
+    #[test]
+    fn the_health_line_sums_up_one_second() {
+        let millis = Duration::from_millis;
+        let board = || RenderMessage::Tick(vec![RenderMessage::Overlay(None)]);
+        let mut listener = Listener::new();
+        let mut health = Health::default();
+        for still_waiting in [2, 1, 0] {
+            health.received(&board(), still_waiting);
+        }
+        health.drew(millis(3));
+        health.drew(millis(1));
+        health.report();
+        assert_eq!(
+            listener.lines(),
+            ["RENDERER Last second: 2 draws, slowest 3.0ms, 3 messages, queue ≤ 3"]
+        );
+
+        // the next second starts from nothing
+        health.received(&board(), 0);
+        health.drew(millis(1));
+        health.report();
+        assert_eq!(
+            listener.lines(),
+            ["RENDERER Last second: 1 draw, slowest 1.0ms, 1 message, queue ≤ 1"]
+        );
+
+        // drawing that line isn't news, and nor is a card that's only passing the time
+        let card = RenderMessage::Card(CardSnapshot::default());
+        health.received(&RenderMessage::Tick(vec![card]), 0);
+        health.drew(millis(1));
+        health.report();
+        assert_eq!(listener.lines(), [""; 0]);
+    }
+
+    #[test]
+    fn only_a_new_view_is_worth_a_line_but_every_change_of_layout_is_sent() {
+        let (layout_tx, mut layout_rx) = watch::channel(BoardLayout::default());
+        let garden = BoardLayout {
+            holes: vec![Rect::new(0, 0, 5, 3)],
+            ..BoardLayout::default()
+        };
+        let saucepan = BoardLayout {
+            saucepans: vec![(0, Rect::new(0, 0, 5, 1))],
+            ..garden.clone()
+        };
+        let card = BoardLayout {
+            overlay: Some(Overlay::Won { score: 1 }),
+            ..garden.clone()
+        };
+        let mut listener = Listener::new();
+
+        for (layout, is_sent, expected) in [
+            (&garden, true, Some("New garden drawn")),
+            (&garden, false, None),
+            (&saucepan, true, None),
+            (&card, true, Some("New card drawn")),
+        ] {
+            send_layout(&layout_tx, layout.clone());
+
+            assert_eq!(layout_rx.has_changed().unwrap(), is_sent);
+            assert_eq!(*layout_rx.borrow_and_update(), *layout);
+            let expected = expected.map(|e| format!("RENDERER {e}, layout sent to Game, 1 hole"));
+            assert_eq!(listener.lines(), Vec::from_iter(expected));
+        }
+    }
+
+    #[test]
+    fn a_trace_that_has_to_wrap_stays_clear_of_the_times_and_names() {
+        let tag = TraceTag {
+            time: "31.482".into(),
+            task: "GAME",
+            color: Color::Green,
+        };
+        let entry = TextEntry::trace(tag, "Click 2,2 → no hole there");
+        let lines: Vec<String> = entry_lines(&entry, 30)
+            .iter()
+            .map(Line::to_string)
+            .collect();
+
+        assert_eq!(
+            lines,
+            [
+                "31.482 GAME     Click 2,2 → no",
+                "                hole there",
+            ]
+        );
     }
 
     #[test]

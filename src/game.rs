@@ -116,7 +116,7 @@ impl Game {
     }
 
     pub fn init(&mut self, now: Instant) {
-        tracing::info!(
+        tracing::debug!(
             "Init: Naming {} moles from pool of {} names and {} holes",
             self.num_moles,
             self.mole_names.len(),
@@ -142,6 +142,11 @@ impl Game {
         self.select(difficulty, now);
         self.card.whack(difficulty, now);
         self.starts_at = Some(now + START_DELAY);
+        tracing::info!(
+            difficulty = difficulty.name(),
+            state = "chosen",
+            result = "level 1 once its mole is whacked"
+        );
     }
 
     fn start_game(&mut self, difficulty: Difficulty, now: Instant) {
@@ -162,13 +167,20 @@ impl Game {
         self.panel_update_buffer.push(RenderMessage::Overlay(None));
         self.replace_board(now);
         self.event_buffer.push(GameEvent::LevelStarted { level });
+        tracing::info!(
+            level,
+            state = "started",
+            moles = self.num_moles,
+            to_whack = self.config.whacks_to_clear,
+            escapes_allowed = self.config.max_escapes
+        );
     }
 
     // the only place that looks at the real clock, so that a play test can run on a simulated one
     pub async fn run(mut self) -> Result<(), io::Error> {
         let mut interval = time::interval(Duration::from_millis(self.tick_duration));
 
-        tracing::info!(
+        tracing::debug!(
             "Entered Game::run() with tick interval {}ms",
             self.tick_duration
         );
@@ -220,6 +232,11 @@ impl Game {
     // tell the Journal what's happened since the last tick
     async fn send_events(&mut self) {
         for event in self.event_buffer.drain(..) {
+            tracing::debug!(
+                ?event,
+                room_for = self.event_tx.capacity(),
+                "Sending to Journal:"
+            );
             // the game is still playable without a Journal
             if let Err(e) = self.event_tx.send(event).await {
                 tracing::warn!("Journal is gone, dropped {:?}", e.0);
@@ -246,8 +263,20 @@ impl Game {
         // and not at all while a card is up, but it has to be in the right place afterwards
         let position = Position::new(mouse_event.column, mouse_event.row);
         self.whacker.move_to(position);
+
+        // everything traced until this returns is part of the click
+        let is_click = mouse_event.kind == MouseEventKind::Down(MouseButton::Left);
+        let (column, row) = (position.x, position.y);
+        let _click = is_click.then(|| tracing::info_span!("Click", column, row).entered());
+        if !is_click {
+            tracing::trace!(column, row, "Mouse {:?}", mouse_event.kind);
+        }
+
         // the player can't have aimed at something that hasn't been drawn yet
         if !is_same_card(self.layout_rx.borrow().overlay, self.overlay) {
+            if is_click {
+                tracing::info!("ignored, Renderer hasn't drawn this screen yet");
+            }
             return;
         }
         if let Some(overlay) = self.overlay {
@@ -255,14 +284,19 @@ impl Game {
             return;
         }
         if self.finishing_level() {
+            if is_click {
+                tracing::info!("ignored, the level's already cleared");
+            }
             return;
         }
 
         let in_garden = self.layout_rx.borrow().garden.contains(position);
-        if in_garden && mouse_event.kind == MouseEventKind::Down(MouseButton::Left) {
-            let hit = self
-                .mole_at(position)
-                .is_some_and(|index| self.whack(index, now));
+        if in_garden && is_click {
+            let target = self.mole_at(position);
+            if target.is_none() {
+                tracing::info!("no hole there, just a swing");
+            }
+            let hit = target.is_some_and(|index| self.whack(index, now));
             self.whacker.swing(position, hit, now);
         }
     }
@@ -272,15 +306,32 @@ impl Game {
     fn whack(&mut self, index: usize, now: Instant) -> bool {
         let mole = &mut self.moles[index];
         if mole.stage == MoleStage::Whacked {
+            tracing::info!(
+                hole = mole.hole_index,
+                result = "ignored, it's just been whacked"
+            );
             return false; // it's had enough
         }
         if mole.height == 0.0 {
+            tracing::info!(
+                hole = mole.hole_index,
+                mole = %mole.name,
+                stage = ?mole.stage,
+                result = "missed"
+            );
             self.event_buffer.push(GameEvent::Missed);
             return false;
         }
 
         let damage = self.config.whacker_damage;
         mole.hit(damage, now);
+        tracing::info!(
+            hole = mole.hole_index,
+            mole = %mole.name,
+            stage = ?mole.stage,
+            result = if mole.hp == 0 { "whacked" } else { "hit" },
+            hp_left = (mole.hp > 0).then_some(mole.hp),
+        );
         self.event_buffer.push(GameEvent::MoleHit {
             name: mole.name.clone(),
             damage,
@@ -450,9 +501,19 @@ impl Game {
             {
                 self.queue_board_update();
             } else if self.level == NUM_LEVELS {
+                tracing::info!(
+                    level = self.level,
+                    state = "cleared",
+                    result = "game won, moles paused"
+                );
                 self.event_buffer.push(GameEvent::Won);
                 self.show_overlay(Overlay::Won { score: self.score }, now);
             } else {
+                tracing::info!(
+                    level = self.level,
+                    state = "cleared",
+                    result = "show card, moles paused"
+                );
                 self.event_buffer.push(GameEvent::LevelCleared);
                 self.show_overlay(Overlay::LevelCleared { level: self.level }, now);
             }
@@ -469,6 +530,12 @@ impl Game {
             }
         }
         if self.has_lost() {
+            tracing::info!(
+                level = self.level,
+                state = "lost",
+                escapes = self.escapes,
+                result = "show card, moles paused"
+            );
             self.event_buffer.push(GameEvent::Lost);
             let (level, score) = (self.level, self.score);
             self.show_overlay(Overlay::Lost { level, score }, now);
@@ -525,7 +592,7 @@ impl Game {
 
     // give each mole a name and put it in a hole
     fn name_and_assign_moles(&mut self) {
-        tracing::info!(
+        tracing::debug!(
             "Naming {} moles and assigning them to holes",
             self.num_moles
         );
@@ -557,7 +624,7 @@ impl Game {
     // get a random mole name from the list
     fn get_mole_name(&mut self) -> String {
         let index = self.pick_unused_name().unwrap_or_else(|| {
-            tracing::info!("Ran out of mole names, reloading from {}", MOLE_NAME_FILE);
+            tracing::debug!("Ran out of mole names, reloading from {}", MOLE_NAME_FILE);
             self.mole_names = read_mole_names(MOLE_NAME_FILE);
             self.pick_unused_name()
                 .expect("there should be more names than moles")
@@ -586,7 +653,7 @@ impl Game {
 
 // generate moles as set up in the config
 fn init_moles(num_moles: u64, config: &GameConfig, now: Instant, rng: &mut SmallRng) -> Vec<Mole> {
-    tracing::info!("Generating {} moles", num_moles);
+    tracing::debug!("Generating {} moles", num_moles);
     (0..num_moles)
         .map(|_| Mole::new(config, now, rng))
         .collect()
@@ -594,7 +661,7 @@ fn init_moles(num_moles: u64, config: &GameConfig, now: Instant, rng: &mut Small
 
 // generate holes, with each row centered on the widest one
 pub fn init_holes(num_holes: u64) -> Vec<Hole> {
-    tracing::info!("Generating {} holes", num_holes);
+    tracing::debug!("Generating {} holes", num_holes);
 
     let rows = GARDEN_ROWS[num_holes as usize];
     let widest = rows.iter().copied().max().unwrap_or(0);
@@ -610,7 +677,7 @@ pub fn init_holes(num_holes: u64) -> Vec<Hole> {
 }
 
 fn read_mole_names(filename: &str) -> Vec<String> {
-    tracing::info!("Reading mole names from file {}", filename);
+    tracing::debug!("Reading mole names from file {}", filename);
     let file = File::open(filename).expect("Couldn't read mole name file {filename}");
     let buf = BufReader::new(file);
     buf.lines()
@@ -623,6 +690,7 @@ mod tests {
     use super::*;
     use crate::animation::{SAUCEPAN_FRAME, SWING_FALL, WHACKED_FRAME, WHACKED_FRAMES, WINCE};
     use crate::message_format::{Impact, MoleLook};
+    use crate::tracing_layer::testing::Listener;
     use rand::SeedableRng;
     use ratatui::layout::Rect;
     use std::collections::HashSet;
@@ -1319,6 +1387,93 @@ mod tests {
         click(&mut game, 2);
         assert!(!landing(&mut game).hit, "nobody's home");
         assert_eq!(game.event_buffer, [GameEvent::Missed]);
+    }
+
+    #[test]
+    fn a_click_is_traced_with_what_it_found_and_what_came_of_it() {
+        let mut game = raised_game();
+        let mut listener = Listener::new();
+
+        for (column, expected) in [
+            (2, "hole 0, Pip Up → hit, 50 HP left"),
+            (2, "hole 0, Pip Up → whacked"),
+            (2, "hole 0 → ignored, it's just been whacked"),
+            (10, "no hole there, just a swing"),
+        ] {
+            click(&mut game, column);
+            assert_eq!(
+                listener.lines(),
+                [format!("GAME Click {column},2 → {expected}")]
+            );
+        }
+
+        game.whacks = game.config.whacks_to_clear;
+        click(&mut game, 2);
+        assert_eq!(
+            listener.lines(),
+            ["GAME Click 2,2 → ignored, the level's already cleared"]
+        );
+
+        let mut game = target_game();
+        listener.lines();
+        click(&mut game, 2);
+        assert_eq!(
+            listener.lines(),
+            ["GAME Click 2,2 → hole 0, Pip Down → missed"]
+        );
+    }
+
+    #[test]
+    fn a_click_on_an_old_screen_is_traced_but_the_mouse_moving_never_is() {
+        let mut game = raised_game();
+        game.show_overlay(Overlay::LevelCleared { level: 1 }, Instant::now());
+        let mut listener = Listener::new();
+
+        click(&mut game, 2);
+        assert_eq!(
+            listener.lines(),
+            ["GAME Click 2,2 → ignored, Renderer hasn't drawn this screen yet"]
+        );
+
+        for mut game in [game, raised_game(), choosing_game()] {
+            listener.lines();
+            mouse(&mut game, MouseEventKind::Moved, 22, 2);
+            assert_eq!(listener.lines(), [""; 0]);
+        }
+    }
+
+    #[test]
+    fn choosing_and_starting_and_ending_a_level_are_traced_with_the_reason() {
+        let mut game = choosing_game();
+        let mut listener = Listener::new();
+        click(&mut game, 2);
+        finish_choosing(&mut game);
+        assert_eq!(
+            listener.lines(),
+            [
+                "GAME Click 2,2 → Easy chosen → level 1 once its mole is whacked",
+                "GAME Level 1 started, 5 moles, 15 to whack, 50 escapes allowed",
+            ]
+        );
+
+        for (level, whacks, escapes, expected) in [
+            (2, 100, 0, "Level 2 cleared → show card, moles paused"),
+            (5, 100, 0, "Level 5 cleared → game won, moles paused"),
+            (
+                3,
+                0,
+                50,
+                "Level 3 lost, 50 escapes → show card, moles paused",
+            ),
+        ] {
+            let now = Instant::now();
+            game.start_level(level, now);
+            game.whacks = whacks;
+            game.escapes = escapes;
+            listener.lines();
+            game.update_board(now);
+            assert_eq!(listener.lines(), [format!("GAME {expected}")]);
+        }
     }
 
     #[test]

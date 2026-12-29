@@ -54,7 +54,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // set up tracing
     // for sending traces to the debug panel
     let (trace_debug_tx, trace_debug_rx) = mpsc::unbounded_channel();
-    let tracing_layer = TracingLayer::new(trace_debug_tx);
+    let tracing_layer = TracingLayer::new(trace_debug_tx).with_filter(TracingLayer::filter());
+
+    // The log file gets everything, even each move of the mouse, so a thread of its own does the writing
+    // and no task has to wait for the disk. The guard writes whatever's left at the end of main().
+    let log_file = tracing_appender::rolling::never(LOG_PATH, LOG_FILENAME);
+    let (log_writer, _log_guard) = tracing_appender::non_blocking(log_file);
 
     // construct a subscriber registry to allow for layers (top level, debug panel output)
     let fmt_layer = tracing_subscriber::fmt::layer()
@@ -63,8 +68,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_file(true)
         .with_line_number(true)
         .with_thread_ids(true)
-        .with_target(false)
-        .with_writer(tracing_appender::rolling::never(LOG_PATH, LOG_FILENAME));
+        .with_writer(log_writer);
 
     tracing_subscriber::registry()
         .with(fmt_layer)
