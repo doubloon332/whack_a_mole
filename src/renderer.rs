@@ -34,7 +34,7 @@ const TOP_PANEL_PERC: u16 = 70;
 const TOP_LEFT_PANEL_PERC: u16 = 60;
 
 // controls shown on the bottom line; keep in sync with Game::handle_key_event()
-const PLAYING_CONTROLS: &str = "Q = Quit | [ = Fewer moles and holes | ] = More moles and holes";
+const PLAYING_CONTROLS: &str = "Q = Quit";
 const START_CONTROLS: &str = "Arrows or 1-3 = Choose | Enter or click = Start | Q = Quit";
 const CLEARED_CONTROLS: &str = "Enter = Next level | Q = Quit";
 const GAME_OVER_CONTROLS: &str = "Enter = Back to the start | Q = Quit";
@@ -548,7 +548,10 @@ mod tests {
             let mut screen = Screen::new();
             screen.set_overlay(overlay);
 
-            assert!(draw_lines(&screen)[23].contains(expected), "{overlay:?}");
+            let controls = &draw_lines(&screen)[23];
+            assert!(controls.contains(expected), "{overlay:?}");
+            // the number of moles is up to the difficulty
+            assert!(!controls.contains("moles"), "{controls}");
         }
     }
 

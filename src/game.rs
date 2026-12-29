@@ -305,8 +305,6 @@ impl Game {
             self.shutdown();
         } else if let Some(overlay) = self.overlay {
             self.handle_overlay_key(overlay, key_event.code);
-        } else if !self.finishing_level() {
-            self.handle_playing_key(key_event.code);
         }
     }
 
@@ -374,59 +372,19 @@ impl Game {
         }
     }
 
-    // keys while the moles are out
-    fn handle_playing_key(&mut self, key: KeyCode) {
-        match key {
-            KeyCode::Char('[') => {
-                if self.num_moles > MIN_MOLES {
-                    tracing::info!(
-                        "Decreasing number of moles from {} to {}",
-                        self.num_moles,
-                        self.num_moles - 1
-                    );
-                    self.num_moles -= 1;
-                    tracing::info!(
-                        "Decreasing number of holes from {} to {}",
-                        self.num_holes,
-                        self.num_holes - 1
-                    );
-                    self.num_holes -= 1;
-                    self.rebuild_board();
-                } else {
-                    tracing::info!(
-                        "Tried to decrease number of moles but already at {} minimum!",
-                        MIN_MOLES
-                    )
-                }
-            }
-            KeyCode::Char(']') => {
-                if self.num_moles < MAX_MOLES {
-                    tracing::info!(
-                        "Increasing number of moles from {} to {}",
-                        self.num_moles,
-                        self.num_moles + 1
-                    );
-                    self.num_moles += 1;
-                    tracing::info!(
-                        "Increasing number of holes from {} to {}",
-                        self.num_holes,
-                        self.num_holes + 1
-                    );
-                    self.num_holes += 1;
-                    self.rebuild_board();
-                } else {
-                    tracing::info!(
-                        "Tried to increase number of moles but already at {} maximun!",
-                        MAX_MOLES
-                    )
-                }
-            }
-            _ => {}
+    // restart the level with a different number of moles & holes, or as near to it as fits
+    #[allow(dead_code)] // nothing sets this yet; it's kept for custom games
+    fn set_num_moles(&mut self, num_moles: u64) {
+        let num_moles = num_moles.clamp(MIN_MOLES, MAX_MOLES);
+        if num_moles == self.num_moles {
+            return;
         }
-    }
-
-    // start again with the current number of moles & holes
-    fn rebuild_board(&mut self) {
+        tracing::info!(
+            "Changing number of moles & holes from {} to {num_moles}",
+            self.num_moles
+        );
+        self.num_moles = num_moles;
+        self.num_holes = num_moles;
         self.score = self.level_start_score;
         self.replace_board();
     }
@@ -1123,7 +1081,6 @@ mod tests {
         other.stage_ends_at = now;
         game.moles.push(other);
         click(&mut game, 10);
-        press(&mut game, ']');
         game.handle_key_event(KeyCode::Enter.into());
         game.update_board(now + SWING_FALL);
         assert_eq!(game.overlay, None);
@@ -1177,7 +1134,7 @@ mod tests {
             game.update_board(now + Duration::from_secs(1));
             game.update_board(now + Duration::from_secs(60));
             click(&mut game, 2);
-            press(&mut game, '[');
+            press(&mut game, ' ');
             assert_eq!(game.overlay, Some(card));
             assert_eq!(game.event_buffer.pop(), Some(event.clone()));
             assert!(!game.event_buffer.contains(&event));
@@ -1202,7 +1159,7 @@ mod tests {
         assert_eq!(last_board(&game).whacks, 0);
         click(&mut game, 2);
         assert_eq!(last_board(&game).whacks, 1);
-        press(&mut game, ']');
+        game.set_num_moles(game.num_moles + 1);
         assert_eq!(last_board(&game).whacks, 0);
         for level in 1..=5 {
             game.start_level(level);
@@ -1215,13 +1172,13 @@ mod tests {
     }
 
     #[test]
-    fn brackets_restore_the_score_at_the_start_of_this_level() {
+    fn changing_the_number_of_moles_restores_the_score_at_the_start_of_this_level() {
         let mut game = new_game();
         game.score = 1500;
         game.start_level(2);
         game.score += 200;
         game.escapes = 3;
-        press(&mut game, ']');
+        game.set_num_moles(game.num_moles + 1);
         assert_eq!((game.level, game.score, game.escapes), (2, 1500, 0));
     }
 
@@ -1235,7 +1192,7 @@ mod tests {
         assert!(game.event_buffer.is_empty(), "no level has started");
         game.panel_update_buffer.clear();
 
-        press(&mut game, ']');
+        press(&mut game, ' ');
         click(&mut game, 2);
         game.update_board(Instant::now() + Duration::from_secs(60));
 
@@ -1373,14 +1330,14 @@ mod tests {
     }
 
     #[test]
-    fn brackets_restart_cleanly_in_the_middle_of_a_swing_and_a_reaction() {
-        for key in ['[', ']'] {
+    fn changing_the_number_of_moles_is_clean_in_the_middle_of_a_swing_and_a_reaction() {
+        for num_moles in [7, 9] {
             let mut game = raised_game();
             click(&mut game, 2);
             click(&mut game, 2);
             game.update_board(Instant::now() + SWING_FALL);
 
-            press(&mut game, key);
+            game.set_num_moles(num_moles);
             game.update_board(Instant::now());
 
             let board = last_board(&game);
@@ -1398,8 +1355,8 @@ mod tests {
     #[test]
     fn a_rebuilt_board_or_whacked_mole_never_shows_the_last_swing() {
         let actions: [fn(&mut Game); 3] = [
-            |game| press(game, '['),
-            |game| press(game, ']'),
+            |game| game.set_num_moles(7),
+            |game| game.set_num_moles(9),
             |game| click(game, 2),
         ];
         for action in actions {
@@ -1595,56 +1552,50 @@ mod tests {
     }
 
     #[test]
-    fn left_bracket_removes_a_mole_and_a_hole() {
-        let mut game = new_game();
+    fn brackets_no_longer_change_the_number_of_moles() {
+        for key in ['[', ']'] {
+            let mut game = new_game();
+            game.panel_update_buffer.clear();
 
-        press(&mut game, '[');
+            press(&mut game, key);
 
-        assert_eq!(game.moles.len(), 7);
-        assert_eq!(game.holes.len(), 7);
-        assert_each_mole_has_its_own_hole(&game);
-    }
-
-    #[test]
-    fn left_bracket_names_each_mole_once() {
-        let mut game = new_game();
-        let names_before = game.mole_names.len();
-
-        press(&mut game, '[');
-
-        assert_eq!(names_before - game.mole_names.len(), game.moles.len());
-    }
-
-    #[test]
-    fn right_bracket_adds_a_mole_and_a_hole() {
-        let mut game = new_game();
-
-        press(&mut game, ']');
-
-        assert_eq!(game.moles.len(), 9);
-        assert_eq!(game.holes.len(), 9);
-        assert_each_mole_has_its_own_hole(&game);
-    }
-
-    #[test]
-    fn right_bracket_stops_at_the_most_holes_that_fit() {
-        let mut game = new_game();
-
-        for _ in 0..200 {
-            press(&mut game, ']');
+            assert_eq!((game.moles.len(), game.holes.len()), (8, 8));
+            assert!(game.panel_update_buffer.is_empty());
         }
-
-        assert_eq!(game.moles.len(), 25);
-        assert_eq!(game.holes.len(), 25);
     }
 
     #[test]
-    fn right_bracket_at_maximum_leaves_moles_alone() {
+    fn changing_the_number_of_moles_gives_each_a_hole_and_a_new_name() {
+        for num_moles in [7, 9] {
+            let mut game = new_game();
+            let names_before = game.mole_names.len();
+
+            game.set_num_moles(num_moles);
+
+            assert_eq!(game.moles.len() as u64, num_moles);
+            assert_eq!(game.holes.len() as u64, num_moles);
+            assert_eq!(names_before - game.mole_names.len(), game.moles.len());
+            assert_each_mole_has_its_own_hole(&game);
+        }
+    }
+
+    #[test]
+    fn the_number_of_moles_stays_within_what_fits() {
+        for (num_moles, expected) in [(0, 5), (200, 25)] {
+            let mut game = new_game();
+
+            game.set_num_moles(num_moles);
+
+            assert_eq!((game.moles.len(), game.holes.len()), (expected, expected));
+        }
+    }
+
+    #[test]
+    fn asking_for_the_same_number_of_moles_leaves_them_alone() {
         let mut game = new_game();
-        game.num_moles = MAX_MOLES;
         let names_before = game.mole_names.len();
 
-        press(&mut game, ']');
+        game.set_num_moles(game.num_moles);
 
         assert_eq!(game.mole_names.len(), names_before);
     }
@@ -1785,7 +1736,7 @@ mod tests {
         });
         game.layout_rx = layout_rx;
 
-        press(&mut game, '[');
+        game.set_num_moles(7);
 
         assert_eq!(game.mole_at((72, 1).into()), None);
     }
@@ -1808,31 +1759,8 @@ mod tests {
     }
 
     #[test]
-    fn brackets_reset_both_counters() {
-        for key in ['[', ']'] {
-            let mut game = new_game();
-            game.score = 300;
-            game.escapes = 2;
-            press(&mut game, key);
-            let board = last_board(&game);
-            assert_eq!((board.score, board.escapes), (0, 0));
-        }
-    }
-
-    #[test]
-    fn brackets_queue_the_resized_board() {
-        for (key, num_holes) in [('[', 7), (']', 9)] {
-            let mut game = new_game();
-
-            press(&mut game, key);
-
-            assert_eq!(last_board(&game).holes.len(), num_holes);
-        }
-    }
-
-    #[test]
-    fn brackets_reset_the_board_at_any_stage() {
-        for (key, num_holes) in [('[', 7), (']', 9)] {
+    fn changing_the_number_of_moles_resets_the_board_at_any_stage() {
+        for num_moles in [7, 9] {
             for stages_passed in 1..=4 {
                 let mut game = new_game();
                 for mole in &mut game.moles {
@@ -1843,10 +1771,10 @@ mod tests {
                     mole.update(mole.stage_started_at + halfway);
                 }
 
-                press(&mut game, key);
+                game.set_num_moles(num_moles);
 
                 let holes = &last_board(&game).holes;
-                assert_eq!(holes.len(), num_holes);
+                assert_eq!(holes.len() as u64, num_moles);
                 assert!(holes.iter().all(|h| h.mole_height == 0.0));
                 assert_each_mole_has_its_own_hole(&game);
             }
