@@ -18,7 +18,8 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::canvas::Canvas;
 use ratatui::{
-    Frame,
+    Frame, Terminal,
+    backend::Backend,
     widgets::{Block, BorderType, Borders, Paragraph},
 };
 
@@ -53,7 +54,7 @@ const THOUGHT_INDENT: &str = "  ";
 
 #[derive(Debug)]
 // screen layout
-struct Screen {
+pub struct Screen {
     // ratatui constructs 3 panels across 2 layouts:
     // first, split top & bottom portions (1 layout),
     // then split top left & top right (2nd layout)
@@ -104,7 +105,7 @@ impl Default for Screen {
 }
 
 impl Screen {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
 
@@ -122,7 +123,7 @@ impl Screen {
     }
 
     // apply the contents of a message (but don't draw)
-    fn apply(&mut self, msg: RenderMessage) {
+    pub fn apply(&mut self, msg: RenderMessage) {
         self.has_changed = true;
         match msg {
             RenderMessage::Tick(messages) => {
@@ -158,8 +159,30 @@ impl Screen {
     }
 
     // before the Game's first tick there's only an empty garden, which nobody should see
-    fn needs_draw(&self) -> bool {
+    pub fn needs_draw(&self) -> bool {
         self.has_game && self.has_changed
+    }
+
+    // draw on any terminal, real or not, returning where everything went
+    pub fn draw<B: Backend>(
+        &mut self,
+        terminal: &mut Terminal<B>,
+    ) -> Result<BoardLayout, B::Error> {
+        let mut layout = BoardLayout::default();
+        terminal.draw(|frame| layout = render(frame, self))?;
+        self.has_changed = false;
+        Ok(layout)
+    }
+
+    pub fn overlay(&self) -> Option<Overlay> {
+        self.overlay
+    }
+
+    pub fn board(&self) -> Option<&BoardSnapshot> {
+        self.panels.iter().find_map(|panel| match &panel.content {
+            PanelContent::Board(board) => Some(board),
+            PanelContent::Text(_) => None,
+        })
     }
 
     // the controls that work right now
@@ -233,10 +256,7 @@ impl Renderer {
         // wait on messages or shutdown signal, drawing at most once per tick & only after a message
         loop {
             tokio::select! {
-                _ = interval.tick(), if self.screen.needs_draw() => {
-                    self.draw()?;
-                    self.screen.has_changed = false;
-                }
+                _ = interval.tick(), if self.screen.needs_draw() => self.draw()?,
                 _ = self.shutdown_rx.changed() => break,
                 Some(msg) = self.render_rx.recv() => self.screen.apply(msg),
                 Some(msg) = self.trace_rx.recv() => self.screen.apply(msg),
@@ -247,9 +267,7 @@ impl Renderer {
 
     // draw the current screen as supplied by render(), telling Game if any holes moved
     pub fn draw(&mut self) -> std::io::Result<()> {
-        let mut layout = BoardLayout::default();
-        self.terminal
-            .draw(|frame| layout = render(frame, &self.screen))?;
+        let layout = self.screen.draw(&mut self.terminal)?;
         self.layout_tx.send_if_modified(|current| {
             let changed = *current != layout;
             *current = layout;
@@ -457,7 +475,7 @@ mod tests {
     use super::*;
     use crate::config::Difficulty;
     use crate::message_format::{HoleSnapshot, PanelUpdate};
-    use ratatui::{Terminal, backend::TestBackend, layout::Rect, style::Modifier};
+    use ratatui::{backend::TestBackend, layout::Rect, style::Modifier};
     use std::collections::HashSet;
 
     fn draw_lines(screen: &Screen) -> Vec<String> {

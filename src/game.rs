@@ -299,6 +299,11 @@ impl Game {
         true
     }
 
+    // for a play test to check on them; players only see what the Renderer draws
+    pub fn moles(&self) -> &[Mole] {
+        &self.moles
+    }
+
     // index of the mole whose hole is at a screen position, whether or not the mole is showing
     fn mole_at(&self, position: Position) -> Option<usize> {
         let hole = self.layout_rx.borrow().hole_at(position)?;
