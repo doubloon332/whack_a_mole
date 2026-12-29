@@ -42,6 +42,10 @@ impl Whacker {
         self.swing = None;
     }
 
+    pub fn is_swinging(&self) -> bool {
+        self.swing.is_some()
+    }
+
     // work out how it looks now, returning whether that's any different
     pub fn update(&mut self, now: Instant, garden: Rect) -> bool {
         self.swing = self.swing.filter(|swing| !swing.is_over(now));

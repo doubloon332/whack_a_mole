@@ -9,7 +9,19 @@ use crate::thoughts::{Thoughts, decline, thought_gap};
 use tokio::sync::mpsc;
 use tokio::time::sleep_until;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+const SONG_LINE_GAP: Duration = Duration::from_secs(2);
+const WINNING_SONG: &[&str] = &[
+    "Oh, the man at the tip wears a lovely hi-vis,",
+    "And he knows, to the inch, where the cardboard skip is.",
+    "A pie is a dinner, a flan is a guess,",
+    "A trifle's a sponge in a state of distress.",
+    "You can't rush a crumpet, you can't trust a prune,",
+    "And gravy is soup that's been called up too soon.",
+    "Oh, the tip shuts at four and it's starting to rain,",
+    "There's a fridge in the boot, and it's saying my name.",
+];
 
 // the last entry, once the moles have won
 const LOST_ENTRY: &str = "The lawn's theirs. So is the shed. Last night they were in the kitchen, \
@@ -22,7 +34,8 @@ pub struct Journal {
     render_tx: mpsc::Sender<RenderMessage>,
     level: u32,
     level_started_at: Instant,
-    next_thought_at: Option<Instant>, // None unless a level is being played
+    next_thought_at: Option<Instant>,
+    song: &'static [&'static str], // lines still to sing
     thoughts: Thoughts,
 }
 
@@ -37,6 +50,7 @@ impl Journal {
             level: 1,
             level_started_at: Instant::now(),
             next_thought_at: None,
+            song: &[],
             thoughts: Thoughts::default(),
         }
     }
@@ -46,6 +60,8 @@ impl Journal {
         loop {
             let thought_at = self.next_thought_at;
             let entries = tokio::select! {
+                // A queued restart cancels even a song line due on this tick.
+                biased;
                 event = self.event_rx.recv() => match event {
                     Some(event) => self.write_up(&event, Instant::now()),
                     None => return,
@@ -79,12 +95,19 @@ impl Journal {
         let mut entries = Vec::from_iter(describe(event));
         match event {
             GameEvent::LevelStarted { level } => {
+                if !self.song.is_empty() {
+                    self.song = &[];
+                    self.next_thought_at = None;
+                }
                 self.level = *level;
                 self.level_started_at = now;
                 // keep any thought already on its way, or short levels would keep putting it off
                 self.next_thought_at.get_or_insert(now + thought_gap());
             }
-            GameEvent::Won => self.next_thought_at = None,
+            GameEvent::Won => {
+                self.song = WINNING_SONG;
+                self.next_thought_at = Some(now + SONG_LINE_GAP);
+            }
             GameEvent::Lost => {
                 self.next_thought_at = None;
                 entries.push(TextEntry::thought(LOST_ENTRY));
@@ -98,6 +121,11 @@ impl Journal {
     fn think(&mut self, now: Instant) -> Option<TextEntry> {
         if self.next_thought_at.is_none_or(|due| now < due) {
             return None;
+        }
+        if let Some((&line, rest)) = self.song.split_first() {
+            self.song = rest;
+            self.next_thought_at = (!rest.is_empty()).then_some(now + SONG_LINE_GAP);
+            return Some(TextEntry::thought(line));
         }
         self.next_thought_at = Some(now + thought_gap());
         self.thoughts
@@ -133,7 +161,6 @@ fn describe(event: &GameEvent) -> Option<TextEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
     use tokio::time::timeout;
 
     // a journal whose channels aren't used
@@ -192,6 +219,62 @@ mod tests {
 
             assert_eq!(entries, [TextEntry::new(style, expected)]);
         }
+    }
+
+    #[test]
+    fn the_song_replaces_thoughts_until_the_next_game() {
+        let mut journal = new_journal();
+        let mut now = Instant::now();
+        journal.write_up(&GameEvent::LevelStarted { level: 5 }, now);
+        journal.write_up(&GameEvent::Won, now);
+        for line in [
+            "Oh, the man at the tip wears a lovely hi-vis,",
+            "And he knows, to the inch, where the cardboard skip is.",
+            "A pie is a dinner, a flan is a guess,",
+            "A trifle's a sponge in a state of distress.",
+            "You can't rush a crumpet, you can't trust a prune,",
+            "And gravy is soup that's been called up too soon.",
+            "Oh, the tip shuts at four and it's starting to rain,",
+            "There's a fridge in the boot, and it's saying my name.",
+        ] {
+            now += Duration::from_secs(2);
+            assert_eq!(journal.think(now - Duration::from_millis(1)), None);
+            assert_eq!(journal.think(now), Some(TextEntry::thought(line)));
+        }
+        assert_eq!(journal.think(now + Duration::from_secs(60)), None);
+    }
+
+    #[test]
+    fn a_new_game_interrupts_the_song() {
+        let mut journal = new_journal();
+        let now = Instant::now();
+        journal.write_up(&GameEvent::Won, now);
+        assert!(journal.think(now + Duration::from_secs(2)).is_some());
+        journal.write_up(
+            &GameEvent::LevelStarted { level: 1 },
+            now + Duration::from_secs(3),
+        );
+        assert_eq!(journal.think(now + Duration::from_secs(4)), None);
+        let later = journal.think(now + Duration::from_secs(20)).unwrap();
+        assert!(!WINNING_SONG.contains(&later.text.as_str()));
+    }
+
+    #[tokio::test]
+    async fn a_waiting_restart_takes_priority_over_a_due_song_line() {
+        let (event_tx, event_rx) = mpsc::channel(1);
+        let (render_tx, mut render_rx) = mpsc::channel(2);
+        let mut journal = Journal::new(event_rx, render_tx);
+        journal.write_up(&GameEvent::Won, Instant::now() - SONG_LINE_GAP * 2);
+        event_tx
+            .send(GameEvent::LevelStarted { level: 1 })
+            .await
+            .unwrap();
+        drop(event_tx);
+
+        journal.run().await;
+
+        assert_eq!(next_entry(&mut render_rx).await.text, "Level 1");
+        assert!(render_rx.recv().await.is_none());
     }
 
     #[test]
@@ -268,6 +351,11 @@ mod tests {
 
             journal.write_up(&ending, start);
             journal.write_up(&GameEvent::Missed, start); // a late event changes nothing
+            if ending == GameEvent::Won {
+                for i in 1..=WINNING_SONG.len() {
+                    journal.think(start + SONG_LINE_GAP * i as u32);
+                }
+            }
             assert_eq!(journal.think(much_later), None);
 
             journal.write_up(&GameEvent::LevelStarted { level: 1 }, start);
