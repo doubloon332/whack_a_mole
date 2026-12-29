@@ -1,5 +1,6 @@
 // whack_a_mole - exploring async programming via the popular mole smashing pastime
 
+mod animation;
 mod config;
 mod game;
 mod game_board;
@@ -12,6 +13,7 @@ mod renderer;
 mod thoughts;
 mod tracing_layer;
 mod whacker;
+mod whacker_display;
 
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;

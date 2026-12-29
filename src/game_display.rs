@@ -1,7 +1,17 @@
 // GameDisplay - Owned by Renderer; takes a BoardSnapshot and draws it as text art
 
-use crate::message_format::{BoardLayout, BoardSnapshot};
-use ratatui::{Frame, buffer::Buffer, layout::Rect, style::Color};
+use crate::animation::{
+    AIMED_DIRT, AIMED_GRASS, BLACK_EYE, FIRST_STAR_FRAME, INJURED_FUR, NUM_STARS, POINTS,
+    STAR_TURN, STARS, WHACKED_FACE, WHACKED_FUR, WINCING_FACE, WINCING_FUR,
+};
+use crate::message_format::{BoardLayout, BoardSnapshot, MoleLook};
+use crate::whacker_display;
+use ratatui::{
+    Frame,
+    buffer::Buffer,
+    layout::{Position, Rect},
+    style::{Color, Style},
+};
 
 const GRASS: Color = Color::Indexed(82);
 const DIRT: Color = Color::Indexed(173);
@@ -169,7 +179,7 @@ impl HoleArt {
         (mole_height * self.mole.len() as f32).round() as usize
     }
 
-    fn draw(&self, buf: &mut Buffer, x: u16, opening: u16, visible: usize) {
+    fn draw(&self, buf: &mut Buffer, x: u16, opening: u16, visible: usize, look: MoleLook) {
         let ground = |c| match c {
             '/' | '\\' | '‾' => GRASS,
             _ => DIRT,
@@ -178,10 +188,18 @@ impl HoleArt {
             draw_row(buf, x, opening - dy as u16, row, ground);
         }
         // Anchor the visible prefix at the opening so the ears appear first.
+        let (fur, face) = match look {
+            MoleLook::Unhurt => (FUR, FACE),
+            MoleLook::Wincing => (WINCING_FUR, WINCING_FACE),
+            MoleLook::Injured => (INJURED_FUR, FACE),
+            MoleLook::Whacked { .. } => (WHACKED_FUR, WHACKED_FACE),
+        };
         for (dy, row) in self.mole.iter().take(visible).rev().enumerate() {
-            draw_row(buf, x, opening - dy as u16, row, |c| match c {
-                'o' | '^' | 'ω' => FACE,
-                _ => FUR,
+            let row = with_expression(row, look);
+            draw_row(buf, x, opening - dy as u16, &row, |c| match c {
+                '~' => BLACK_EYE,
+                'o' | '^' | 'ω' | '>' | '<' | 'O' | 'x' | 'U' => face,
+                _ => fur,
             });
         }
         if !self.front.is_empty() {
@@ -190,6 +208,58 @@ impl HoleArt {
                 _ => ground(c),
             });
         }
+    }
+}
+
+// swap the eyes & mouth in a row of mole art to suit how the mole is taking it
+fn with_expression(row: &str, look: MoleLook) -> String {
+    let (eyes, mouth) = match look {
+        MoleLook::Unhurt => (['o', 'o'], 'ω'),
+        MoleLook::Wincing => (['>', '<'], 'O'),
+        MoleLook::Injured => (['o', '~'], 'ω'),
+        MoleLook::Whacked { .. } => (['x', 'x'], 'U'),
+    };
+    let mut eyes = eyes.into_iter();
+    row.chars()
+        .map(|c| match c {
+            'o' => eyes.next().unwrap_or(c),
+            'ω' => mouth,
+            _ => c,
+        })
+        .collect()
+}
+
+// dizzy stars circling a whacked mole's head, and what it was worth
+fn draw_send_off(
+    buf: &mut Buffer,
+    garden: Rect,
+    hole: Rect,
+    art: &HoleArt,
+    frame: u32,
+    points: u32,
+) {
+    let x = hole.x + hole.width / 2;
+    let head = Position::new(x, hole.y);
+    let mole_width = art.mole[0].chars().count() as f32;
+    let radius = (mole_width / 2.0 + 2.0, 1.0 + f32::from(art.height()) / 12.0);
+    if frame >= FIRST_STAR_FRAME {
+        for star in 0..NUM_STARS {
+            let turn = star as f32 / NUM_STARS as f32 + frame as f32 * STAR_TURN;
+            let twinkle = (star + frame).is_multiple_of(2);
+            let symbol = if twinkle { '*' } else { '+' };
+            let color = STARS[star as usize % STARS.len()];
+            whacker_display::draw_around(buf, garden, head, radius, turn, symbol, color);
+        }
+    }
+
+    let text = format!("+{points}");
+    let width = text.len() as u16;
+    if width <= garden.width {
+        let left = x
+            .saturating_sub(width / 2)
+            .clamp(garden.x, garden.right() - width);
+        let y = hole.y.saturating_sub(1).max(garden.y);
+        buf.set_string(left, y, text, Style::new().fg(POINTS).bold());
     }
 }
 
@@ -210,8 +280,11 @@ impl GameDisplay {
 
     // draw the board, returning where each hole ended up
     pub fn render(&self, frame: &mut Frame, area: Rect, snapshot: &BoardSnapshot) -> BoardLayout {
-        let mut layout = BoardLayout::default();
         let area = area.intersection(frame.area());
+        let mut layout = BoardLayout {
+            garden: area,
+            holes: vec![],
+        };
         if area.is_empty() {
             return layout;
         }
@@ -239,12 +312,38 @@ impl GameDisplay {
                     buf[(col, opening)].set_char(blade).set_fg(GRASS);
                 }
             }
-            art.draw(buf, x, opening, art.visible_lines(hole.mole_height));
+            let visible = art.visible_lines(hole.mole_height);
+            art.draw(buf, x, opening, visible, hole.mole_look);
             layout
                 .holes
                 .push(Rect::new(x - radius, top, art.width(), art.height()));
         }
+
+        // everything below goes on top of all the holes
+        if let Some(whacker) = &snapshot.whacker {
+            if let Some(hole) = layout.hole_at(whacker.mouse) {
+                light_up(buf, layout.holes[hole]);
+            }
+            whacker_display::draw(buf, area, whacker, art.width());
+        }
+        for (hole, &hole_area) in snapshot.holes.iter().zip(&layout.holes) {
+            if let MoleLook::Whacked { frame } = hole.mole_look {
+                draw_send_off(buf, area, hole_area, art, frame, snapshot.points_per_whack);
+            }
+        }
         layout
+    }
+}
+
+// show which hole a click would land on
+fn light_up(buf: &mut Buffer, hole: Rect) {
+    for position in hole.positions() {
+        let cell = &mut buf[position];
+        match cell.fg {
+            GRASS => cell.set_fg(AIMED_GRASS),
+            DIRT => cell.set_fg(AIMED_DIRT),
+            _ => cell,
+        };
     }
 }
 
@@ -259,9 +358,10 @@ fn board_size(snapshot: &BoardSnapshot) -> (u16, u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::animation::WHACKED_FRAMES;
     use crate::config::GameConfig;
     use crate::game::{GAME_TICK_DURATION_IN_MILLIS, MAX_HOLES, MIN_HOLES, init_holes};
-    use crate::message_format::HoleSnapshot;
+    use crate::message_format::{HoleSnapshot, WhackerSnapshot};
     use crate::mole::{Mole, MoleStage};
     use ratatui::{Terminal, backend::TestBackend};
     use std::time::Duration;
@@ -277,6 +377,7 @@ mod tests {
                 pos_x: h.pos_x,
                 pos_y: h.pos_y,
                 mole_height: mole_height(i),
+                ..HoleSnapshot::default()
             })
             .collect();
         BoardSnapshot {
@@ -363,10 +464,10 @@ mod tests {
             let x = area.width / 2;
             let opening = art.mole.len() as u16 - 1;
             let mut empty = Buffer::empty(area);
-            art.draw(&mut empty, x, opening, 0);
+            art.draw(&mut empty, x, opening, 0, MoleLook::Unhurt);
             for visible in 1..=art.mole.len() {
                 let mut buf = Buffer::empty(area);
-                art.draw(&mut buf, x, opening, visible);
+                art.draw(&mut buf, x, opening, visible, MoleLook::Unhurt);
                 let top = opening + 1 - visible as u16;
                 let row: String = (0..area.width)
                     .map(|col| buf[(col, top)].symbol())
@@ -509,6 +610,170 @@ mod tests {
                     assert_eq!(layout.hole_at((x, y).into()), Some(raised));
                 }
             }
+        }
+    }
+
+    const LOOKS: [MoleLook; 4] = [
+        MoleLook::Unhurt,
+        MoleLook::Wincing,
+        MoleLook::Injured,
+        MoleLook::Whacked { frame: 2 },
+    ];
+
+    fn draw_buffer(panel: Rect, snapshot: &BoardSnapshot) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(panel.width, panel.height)).unwrap();
+        terminal
+            .draw(|frame| {
+                GameDisplay::new().render(frame, panel, snapshot);
+            })
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    #[test]
+    fn every_way_a_mole_can_take_it_looks_different_at_every_size() {
+        for art in HOLE_ART.iter().chain([&TINY_HOLE_ART]) {
+            let panel = Rect::new(0, 0, art.width() + MIN_GAP, art.height());
+            let pictures = LOOKS.map(|look| {
+                let mut snapshot = board(1, |_| 1.0);
+                snapshot.holes[0].mole_look = look;
+                draw_buffer(panel, &snapshot)
+            });
+
+            for (i, picture) in pictures.iter().enumerate() {
+                assert!(!pictures[..i].contains(picture), "{:?}", LOOKS[i]);
+            }
+        }
+    }
+
+    #[test]
+    fn moles_wince_get_a_black_eye_and_are_knocked_out() {
+        for (look, face) in [
+            (MoleLook::Unhurt, "(o ^ o)"),
+            (MoleLook::Wincing, "(> ^ <)"),
+            (MoleLook::Injured, "(o ^ ~)"),
+            (MoleLook::Whacked { frame: 2 }, "(x ^ x)"),
+        ] {
+            let mut snapshot = board(8, |_| 1.0);
+            snapshot.holes[3].mole_look = look;
+
+            let lines = draw(GARDEN, &snapshot);
+
+            assert!(lines[6].contains(face), "{look:?}: {}", lines[6]);
+            assert!(lines[1].matches("(o ^ o)").count() == 3, "others are fine");
+        }
+    }
+
+    #[test]
+    fn a_whacked_mole_shows_the_points_it_was_worth_at_every_count() {
+        for num_holes in MIN_HOLES..=MAX_HOLES {
+            for whacked in 0..num_holes as usize {
+                let mut snapshot = board(num_holes, |_| 1.0);
+                snapshot.points_per_whack = 37;
+                snapshot.holes[whacked].mole_look = MoleLook::Whacked { frame: 2 };
+
+                let lines = draw(GARDEN, &snapshot);
+
+                assert!(lines.concat().contains("+37"), "{whacked}/{num_holes}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_hole_under_the_mouse_lights_up() {
+        let mut snapshot = board(8, |_| 0.0);
+        let plain = draw_buffer(GARDEN, &snapshot);
+        let mouse = (12, 7).into();
+        snapshot.whacker = Some(raised_whacker(mouse));
+
+        let aimed = draw_buffer(GARDEN, &snapshot);
+
+        // the left edges of the hole the mouse is over & the one before it
+        assert_eq!((plain[(9, 7)].fg, aimed[(9, 7)].fg), (GRASS, AIMED_GRASS));
+        assert_eq!((plain[(1, 2)].fg, aimed[(1, 2)].fg), (GRASS, GRASS));
+    }
+
+    #[test]
+    fn a_raised_whacker_leaves_the_mole_it_is_aimed_at_in_view() {
+        for art in HOLE_ART {
+            // room to raise it without the edges cutting it off
+            let panel = Rect::new(0, 0, art.width() * 3, art.height() * 3);
+            let empty = Buffer::empty(panel);
+            let (x, opening) = (panel.width / 2, art.height() * 2 - 1);
+            let mut plain = empty.clone();
+            art.draw(&mut plain, x, opening, art.mole.len(), MoleLook::Unhurt);
+            let mouse = Position::new(x, opening + 1 - (art.mole.len() as u16).div_ceil(2));
+            let mut buf = plain.clone();
+
+            whacker_display::draw(&mut buf, panel, &raised_whacker(mouse), art.width());
+
+            let is_mole = |p: &Position| [FUR, FACE].contains(&plain[*p].fg);
+            let mole: Vec<_> = panel.positions().filter(is_mole).collect();
+            let hidden = mole
+                .iter()
+                .filter(|&&p| plain[p].symbol() != buf[p].symbol());
+            assert!(hidden.count() * 5 <= mole.len(), "{}", art.width());
+        }
+    }
+
+    #[test]
+    fn stars_move_around_a_whacked_mole_with_every_frame() {
+        let star_spots = |frame| {
+            let mut snapshot = board(8, |_| 1.0);
+            snapshot.holes[3].mole_look = MoleLook::Whacked { frame };
+            let buf = draw_buffer(GARDEN, &snapshot);
+            let is_star = |p: &Position| STARS.contains(&buf[*p].fg);
+            GARDEN.positions().filter(is_star).collect::<Vec<_>>()
+        };
+
+        for frame in FIRST_STAR_FRAME..WHACKED_FRAMES {
+            assert!(!star_spots(frame).is_empty(), "frame {frame}");
+            assert_ne!(star_spots(frame), star_spots(frame - 1), "frame {frame}");
+        }
+    }
+
+    #[test]
+    fn stars_appear_a_few_frames_after_a_whack_and_stay_in_the_garden() {
+        let is_star = |cell: &&ratatui::buffer::Cell| ["*", "+"].contains(&cell.symbol());
+        for (width, height) in [(46, 14), (70, 25), (3, 3)] {
+            for frame in 0..WHACKED_FRAMES {
+                let mut snapshot = board(8, |_| 1.0);
+                for hole in &mut snapshot.holes {
+                    hole.mole_look = MoleLook::Whacked { frame };
+                }
+                let garden = Rect::new(5, 5, width, height);
+                let mut terminal =
+                    Terminal::new(TestBackend::new(width + 10, height + 10)).unwrap();
+                terminal
+                    .draw(|f| {
+                        GameDisplay::new().render(f, garden, &snapshot);
+                    })
+                    .unwrap();
+
+                let buf = terminal.backend().buffer();
+                let outside = |p: &Position| !garden.contains(*p);
+                assert!(
+                    buf.area
+                        .positions()
+                        .filter(outside)
+                        .all(|p| buf[p].symbol() == " ")
+                );
+                if width > 3 {
+                    let stars = buf.content.iter().filter(is_star).count();
+                    // each mole's points start with a + too
+                    assert_eq!(stars > 8, frame >= FIRST_STAR_FRAME, "frame {frame}");
+                }
+            }
+        }
+    }
+
+    fn raised_whacker(mouse: Position) -> WhackerSnapshot {
+        WhackerSnapshot {
+            mouse,
+            target: mouse,
+            lift: 1.0,
+            falling: false,
+            impact: None,
         }
     }
 

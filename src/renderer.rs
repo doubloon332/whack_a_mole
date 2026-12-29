@@ -390,7 +390,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::message_format::HoleSnapshot;
-    use ratatui::{Terminal, backend::TestBackend, style::Modifier};
+    use ratatui::{Terminal, backend::TestBackend, layout::Rect, style::Modifier};
     use std::collections::HashSet;
 
     fn draw_lines(screen: &Screen) -> Vec<String> {
@@ -463,9 +463,8 @@ mod tests {
     fn reported_hole_areas_are_screen_positions_inside_the_garden() {
         let mut screen = Screen::new();
         let hole = HoleSnapshot {
-            pos_x: 0,
-            pos_y: 0,
             mole_height: 0.0,
+            ..HoleSnapshot::default()
         };
         screen.panel_mut(PanelKind::Game).unwrap().content = PanelContent::Board(BoardSnapshot {
             holes: vec![hole],
@@ -481,15 +480,15 @@ mod tests {
         // the middle of the Garden, and its top left border
         assert_eq!(layout.hole_at((24, 8).into()), Some(0));
         assert_eq!(layout.hole_at((0, 0).into()), None);
+        assert_eq!(layout.garden, Rect::new(1, 1, 46, 14));
     }
 
     #[test]
     fn board_is_drawn_inside_the_garden_border() {
         let mut screen = Screen::new();
         let hole = HoleSnapshot {
-            pos_x: 0,
-            pos_y: 0,
             mole_height: 1.0,
+            ..HoleSnapshot::default()
         };
         let empty = draw_lines(&screen);
 

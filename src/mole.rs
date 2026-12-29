@@ -1,6 +1,8 @@
 // Mole - defines the moles that get hit with Whacker
 
+use crate::animation::{STUNNED_PART, WHACKED_FRAME, WHACKED_FRAMES, WINCE, frame_at};
 use crate::config::{GameConfig, MoleTimings};
+use crate::message_format::MoleLook;
 
 use rand::random_range;
 
@@ -17,6 +19,7 @@ pub enum MoleStage {
     Rising,
     Up,
     Sinking,
+    Whacked, // only after a mole is whacked: its reaction, before the new mole starts underground
 }
 
 #[derive(Debug, Clone)]
@@ -29,13 +32,15 @@ pub struct Mole {
     pub stage_started_at: Instant,
     pub stage_ends_at: Instant,
     pub height: f32, // how far out of the hole the mole is, 0.0 (hidden) to 1.0 (fully up)
+    pub last_hit_at: Option<Instant>,
+    pub look: MoleLook,
     pub pos_x: u32,
     pub pos_y: u32,
 }
 
 // what happened to a mole during an update
 pub struct MoleUpdate {
-    pub height_changed: bool,
+    pub looks_changed: bool, // its height or its reaction to a hit
     pub escapes: u32,
 }
 
@@ -55,16 +60,23 @@ impl Mole {
             stage_ends_at: now + random_range(timings.down.clone()),
             timings,
             height: 0.0,
+            last_hit_at: None,
+            look: MoleLook::Unhurt,
             pos_x: MOLE_DEFAULT_STARTING_POS_X,
             pos_y: MOLE_DEFAULT_STARTING_POS_Y,
         }
     }
 
-    // swap a whacked mole for a new one, which starts underground in the same hole
+    // swap a whacked mole for a new one, which starts underground in the same hole once the old one's
+    // reaction is over; the old mole springs up first, so it can be seen however low it was hit
     pub fn replace_whacked(&mut self, config: &GameConfig, name: String, now: Instant) {
         *self = Self {
             name,
             hole_index: self.hole_index,
+            stage: MoleStage::Whacked,
+            stage_ends_at: now + WHACKED_FRAME * WHACKED_FRAMES,
+            height: 1.0,
+            look: MoleLook::Whacked { frame: 0 },
             ..Self::new_at(config, now)
         };
     }
@@ -79,10 +91,11 @@ impl Mole {
             }
             self.start_next_stage();
         }
-        let old_height = self.height;
+        let (old_height, old_look) = (self.height, self.look);
         self.height = self.height_at(now);
+        self.look = self.look_at(now);
         MoleUpdate {
-            height_changed: self.height != old_height,
+            looks_changed: self.height != old_height || self.height > 0.0 && self.look != old_look,
             escapes,
         }
     }
@@ -93,7 +106,9 @@ impl Mole {
             MoleStage::Down => (MoleStage::Rising, self.timings.rise),
             MoleStage::Rising => (MoleStage::Up, random_range(self.timings.up.clone())),
             MoleStage::Up => (MoleStage::Sinking, self.timings.sink),
-            MoleStage::Sinking => (MoleStage::Down, random_range(self.timings.down.clone())),
+            MoleStage::Sinking | MoleStage::Whacked => {
+                (MoleStage::Down, random_range(self.timings.down.clone()))
+            }
         };
         self.stage = stage;
         self.stage_started_at = self.stage_ends_at;
@@ -108,6 +123,18 @@ impl Mole {
             MoleStage::Rising => progress,
             MoleStage::Up => 1.0,
             MoleStage::Sinking => 1.0 - progress,
+            MoleStage::Whacked => ((1.0 - progress) / (1.0 - STUNNED_PART)).min(1.0),
+        }
+    }
+
+    fn look_at(&self, now: Instant) -> MoleLook {
+        match self.last_hit_at {
+            _ if self.stage == MoleStage::Whacked => MoleLook::Whacked {
+                frame: frame_at(now - self.stage_started_at, WHACKED_FRAME),
+            },
+            Some(hit_at) if now < hit_at + WINCE => MoleLook::Wincing,
+            Some(_) => MoleLook::Injured,
+            None => MoleLook::Unhurt,
         }
     }
 }
@@ -225,19 +252,76 @@ mod tests {
         let mut mole = mole_after(MoleStage::Down);
         let start = mole.stage_started_at;
 
-        assert!(!mole.update(start).height_changed, "just started rising");
+        assert!(!mole.update(start).looks_changed, "just started rising");
         assert!(
-            mole.update(start + mole.timings.rise / 2).height_changed,
+            mole.update(start + mole.timings.rise / 2).looks_changed,
             "partly up"
         );
         assert!(
-            mole.update(start + mole.timings.rise).height_changed,
+            mole.update(start + mole.timings.rise).looks_changed,
             "fully up"
         );
         assert!(
-            !mole.update(mole.stage_ends_at - TINY_TIME).height_changed,
+            !mole.update(mole.stage_ends_at - TINY_TIME).looks_changed,
             "still up"
         );
+    }
+
+    #[test]
+    fn a_hit_mole_winces_then_stays_injured_without_changing_its_schedule() {
+        for before in [MoleStage::Down, MoleStage::Rising, MoleStage::Up] {
+            let mut mole = mole_after(before);
+            let mut unhurt = mole.clone();
+            let hit_at = mole.stage_started_at + Duration::from_millis(10);
+            mole.last_hit_at = Some(hit_at);
+
+            for (elapsed, look, changed) in [
+                (Duration::ZERO, MoleLook::Wincing, true),
+                (WINCE - TINY_TIME, MoleLook::Wincing, false),
+                (WINCE, MoleLook::Injured, true),
+                (WINCE + TINY_TIME, MoleLook::Injured, false),
+            ] {
+                let now = hit_at + elapsed;
+                let height_changed = unhurt.update(now).looks_changed;
+                assert_eq!(mole.update(now).looks_changed, changed || height_changed);
+                assert_eq!(mole.look, look);
+                assert_eq!(mole.height, unhurt.height);
+                assert_eq!(mole.stage, unhurt.stage);
+                assert_eq!(mole.stage_ends_at, unhurt.stage_ends_at);
+            }
+        }
+    }
+
+    #[test]
+    fn a_whacked_mole_is_stunned_in_full_view_then_drops() {
+        let now = Instant::now();
+        let whacked_time = WHACKED_FRAME * WHACKED_FRAMES;
+        let mut mole = mole_after(MoleStage::Down); // barely showing
+        mole.replace_whacked(&GameConfig::default(), "Dot".into(), now);
+        assert_eq!(mole.look, MoleLook::Whacked { frame: 0 });
+        assert_eq!(mole.height, 1.0);
+
+        assert!(!mole.update(now + TINY_TIME).looks_changed);
+        assert!(mole.update(now + WHACKED_FRAME).looks_changed);
+        assert_eq!(mole.look, MoleLook::Whacked { frame: 1 });
+        assert_eq!(mole.height, 1.0);
+
+        let mut height = mole.height;
+        for frame in 7..WHACKED_FRAMES {
+            mole.update(now + WHACKED_FRAME * frame);
+            assert_eq!(mole.look, MoleLook::Whacked { frame });
+            assert!(mole.height < height);
+            height = mole.height;
+        }
+
+        let update = mole.update(now + whacked_time);
+        assert!(update.looks_changed);
+        assert_eq!(update.escapes, 0);
+        assert_eq!((mole.stage, mole.height), (MoleStage::Down, 0.0));
+        assert_eq!(mole.look, MoleLook::Unhurt);
+        assert_eq!(mole.stage_started_at, now + whacked_time);
+        let down = mole.stage_ends_at - mole.stage_started_at;
+        assert!(mole.timings.down.contains(&down));
     }
 
     #[test]

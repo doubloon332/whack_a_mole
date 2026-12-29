@@ -26,9 +26,10 @@ pub enum GameEvent {
     Lost,
 }
 
-// where each hole was last drawn, in screen cells, sent from Renderer -> Game
+// where everything was last drawn, in screen cells, sent from Renderer -> Game
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BoardLayout {
+    pub garden: Rect,     // the Garden, inside its border
     pub holes: Vec<Rect>, // in the same order as BoardSnapshot's holes
 }
 
@@ -103,14 +104,47 @@ pub struct BoardSnapshot {
     pub score: u32,
     pub escapes: u32,
     pub max_escapes: u32,
+    pub points_per_whack: u32,
+    pub whacker: Option<WhackerSnapshot>, // only while the mouse is in the Garden
 }
 
-#[derive(Debug, Clone)]
-// a hole's position on the board & how far out its mole is
+#[derive(Debug, Clone, Default)]
+// a hole's position on the board & how its mole looks
 pub struct HoleSnapshot {
     pub pos_x: u16,
     pub pos_y: u16,
     pub mole_height: f32, // 0.0 (hidden) to 1.0 (fully up)
+    pub mole_look: MoleLook,
+}
+
+// how a mole is taking it
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MoleLook {
+    #[default]
+    Unhurt,
+    Wincing, // just hit, but survived
+    Injured, // hit a while ago
+    Whacked {
+        frame: u32,
+    },
+}
+
+// the whacker, in screen cells
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WhackerSnapshot {
+    pub mouse: Position,  // where a click would land
+    pub target: Position, // what the whacker is held over, or has come down on
+    pub lift: f32,        // 0.0 (on the ground) to 1.0 (raised), and a little over on the way up
+    pub falling: bool,
+    pub impact: Option<Impact>,
+}
+
+// sparks from a hit, or dust from a miss
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Impact {
+    pub position: Position,
+    pub hit: bool,
+    pub frame: u32,
 }
 
 #[derive(Debug)]
@@ -150,6 +184,7 @@ mod tests {
     fn finds_the_hole_drawn_on_top_where_holes_overlap() {
         let layout = BoardLayout {
             holes: vec![Rect::new(0, 0, 3, 1), Rect::new(2, 0, 3, 1)],
+            ..BoardLayout::default()
         };
 
         assert_eq!(layout.hole_at((1, 0).into()), Some(0));
