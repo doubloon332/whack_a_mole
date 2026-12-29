@@ -27,6 +27,15 @@ pub const WHACKED_FRAME: Duration = Duration::from_millis(50);
 pub const WHACKED_FRAMES: u32 = 10;
 pub const STUNNED_PART: f32 = 0.6;
 
+// a saucepan knocked off a mole's head, tumbling away until it drops out of sight
+pub const SAUCEPAN_FRAME: Duration = Duration::from_millis(40);
+pub const SAUCEPAN_FRAMES: u32 = 13;
+pub const SAUCEPAN_TURNS: f32 = 1.25;
+// how far away it goes, in widths of a hole; at 1.0 it lands on the next mole & hides its face
+pub const SAUCEPAN_DISTANCE: f32 = 0.7;
+pub const CLANG: &str = "CLANG!";
+pub const CLANG_COLOR: Color = Color::Indexed(231);
+
 // the spade; its angles are in degrees up from lying flat
 pub const RAISED_ANGLE: f32 = 68.0;
 pub const BLADE: Color = Color::Indexed(252);
@@ -88,6 +97,8 @@ pub const START_ARRIVAL: Duration = Duration::from_millis(1100);
 pub const CHOOSE: Duration = Duration::from_millis(220); // for the spade to reach another mole
 pub const SPADE_ENTRY: f32 = 3.5; // where it comes in from; the difficulties are at 0.0 to 2.0
 pub const PEEK: f32 = 0.5; // how far up the moles that aren't selected are
+// from the click on a difficulty to the start of level 1, while its mole is whacked
+pub const START_DELAY: Duration = Duration::from_millis(550);
 
 pub const SIGN_FALL: Duration = Duration::from_millis(180); // into place, on a card Bob's pleased with
 

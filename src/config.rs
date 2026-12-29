@@ -31,6 +31,8 @@ const BASE_WHACKS: u32 = 10;
 const WHACKS_PER_LEVEL: u32 = 5;
 // More HP makes a mole harder to finish off.
 const MOLE_HP: u32 = 100;
+// Moles on Hard wear saucepans, which the first hit knocks off.
+const HARD_MOLE_HP: u32 = 150;
 // Less damage per hit means more hits to whack a mole.
 const WHACKER_DAMAGE: u32 = 50;
 // More points per whack raises the score without changing difficulty.
@@ -50,6 +52,39 @@ const SINK_MS: u64 = 400;
 // Below 1, each step up in hardness is faster (0.92 cuts stage lengths by 8%).
 // Lower values make positive hardness harder and negative hardness easier.
 const TIME_FACTOR: f64 = 0.92;
+// Makes every stage on Hard last longer, to leave time for the third hit. Lower it to make Hard harder.
+const HARD_TIME_STRETCH: f64 = 1.3;
+
+// How many holes are in each row of the garden, by the total number of holes. Every row is centered.
+// Fewer, shorter rows leave room for bigger moles, but more than 5 across don't fit an 80x24 terminal.
+pub const GARDEN_ROWS: [&[u16]; 26] = [
+    &[],
+    &[1],
+    &[2],
+    &[3],
+    &[2, 2],
+    &[3, 2],
+    &[3, 3],
+    &[2, 3, 2],
+    &[3, 2, 3],
+    &[3, 3, 3],
+    &[3, 4, 3],
+    &[4, 3, 4],
+    &[4, 4, 4],
+    &[4, 5, 4],
+    &[4, 3, 3, 4],
+    &[5, 5, 5],
+    &[4, 4, 4, 4],
+    &[3, 4, 3, 4, 3],
+    &[4, 5, 5, 4],
+    &[3, 4, 5, 4, 3],
+    &[5, 5, 5, 5],
+    &[4, 4, 5, 4, 4],
+    &[4, 5, 4, 5, 4],
+    &[5, 4, 5, 4, 5],
+    &[5, 5, 4, 5, 5],
+    &[5, 5, 5, 5, 5],
+];
 
 // where a game starts; every level after that is harder
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -76,6 +111,7 @@ impl Difficulty {
 pub struct GameConfig {
     pub num_moles: u64, // and as many holes
     pub mole_hp: u32,
+    pub has_saucepans: bool, // on the moles' heads, until the first hit
     pub whacker_damage: u32, // taken off a mole's HP by each hit
     pub points_per_whack: u32,
     pub max_escapes: u32,
@@ -100,14 +136,21 @@ impl GameConfig {
             Difficulty::Hard => HARD_OFFSET,
         };
         let hardness = level as i32 - BASE_LEVEL as i32 + offset;
+        let has_saucepans = difficulty == Difficulty::Hard;
+        let (mole_hp, time_stretch) = if has_saucepans {
+            (HARD_MOLE_HP, HARD_TIME_STRETCH)
+        } else {
+            (MOLE_HP, 1.0)
+        };
         Self {
             num_moles: (BASE_MOLES + hardness).max(MIN_MOLES as i32) as u64,
-            mole_hp: MOLE_HP,
+            mole_hp,
+            has_saucepans,
             whacker_damage: WHACKER_DAMAGE,
             points_per_whack: POINTS_PER_WHACK,
             max_escapes: MAX_ESCAPES,
             whacks_to_clear: BASE_WHACKS + WHACKS_PER_LEVEL * level,
-            mole_timings: MoleTimings::for_hardness(hardness),
+            mole_timings: MoleTimings::for_hardness(hardness, time_stretch),
         }
     }
 }
@@ -123,13 +166,13 @@ pub struct MoleTimings {
 
 impl Default for MoleTimings {
     fn default() -> Self {
-        Self::for_hardness(0)
+        Self::for_hardness(0, 1.0)
     }
 }
 
 impl MoleTimings {
-    fn for_hardness(hardness: i32) -> Self {
-        let factor = TIME_FACTOR.powi(hardness);
+    fn for_hardness(hardness: i32, stretch: f64) -> Self {
+        let factor = stretch * TIME_FACTOR.powi(hardness);
         let scaled = |ms| Duration::from_millis(ms).mul_f64(factor);
         Self {
             down: scaled(*DOWN_MS.start())..=scaled(*DOWN_MS.end()),
@@ -155,7 +198,12 @@ mod tests {
                 let config = GameConfig::for_level(difficulty, level);
                 let hardness = level as i32 - 3 + offset;
                 assert_eq!(config.num_moles, (8 + hardness).max(5) as u64);
-                let scaled = |ms| Duration::from_millis(ms).mul_f64(0.92_f64.powi(hardness));
+                // a saucepan takes a third hit, so there's more time to land it
+                let is_hard = difficulty == Difficulty::Hard;
+                let (hp, stretch) = if is_hard { (150, 1.3) } else { (100, 1.0) };
+                assert_eq!(config.has_saucepans, is_hard);
+                let factor = stretch * 0.92_f64.powi(hardness);
+                let scaled = |ms| Duration::from_millis(ms).mul_f64(factor);
                 let timings = config.mole_timings;
                 assert_eq!(timings.down, scaled(2000)..=scaled(5000));
                 assert_eq!(timings.rise, scaled(400));
@@ -168,7 +216,7 @@ mod tests {
                         config.points_per_whack,
                         config.max_escapes
                     ),
-                    (100, 50, 100, 50)
+                    (hp, 50, 100, 50)
                 );
             }
         }

@@ -126,7 +126,7 @@ pub fn draw_posed(buf: &mut Buffer, garden: Rect, hand: (f32, f32), scale: f32, 
 }
 
 // mark the exact spot a click would land on, without hiding what's there
-fn draw_aim(buf: &mut Buffer, garden: Rect, mouse: Position) {
+pub fn draw_aim(buf: &mut Buffer, garden: Rect, mouse: Position) {
     if garden.contains(mouse) {
         let cell = &mut buf[mouse];
         cell.set_bg(AIM).set_fg(AIM_CROSS);

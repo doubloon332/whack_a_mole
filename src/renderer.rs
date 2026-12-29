@@ -378,6 +378,10 @@ fn update_text(entries: &mut VecDeque<TextEntry>, op: TextPanelOp) {
                 entries.pop_front();
             }
         }
+        TextPanelOp::ReplaceLast(entry) => {
+            entries.pop_back();
+            entries.push_back(entry);
+        }
         TextPanelOp::Replace(entry) => *entries = VecDeque::from([entry]),
         TextPanelOp::Clear => entries.clear(),
     }
@@ -859,5 +863,15 @@ mod tests {
 
         assert_eq!(entries.len(), MAX_TEXT_ENTRIES);
         assert_eq!(entries[0].text, "10");
+    }
+
+    #[test]
+    fn only_the_newest_entry_is_rewritten() {
+        let mut entries = VecDeque::from(["Level 1", "Pip hit"].map(TextEntry::plain));
+
+        let entry = TextEntry::plain("Pip hit again");
+        update_text(&mut entries, TextPanelOp::ReplaceLast(entry));
+
+        assert_eq!(entries, ["Level 1", "Pip hit again"].map(TextEntry::plain));
     }
 }

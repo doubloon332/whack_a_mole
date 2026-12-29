@@ -32,8 +32,8 @@ between tasks with locks.
   player. `Game::overlay` is the only record of which is up; the moles only move while there isn't one.
 - `card.rs`: how far a card has got with its animation. Like the whacker, it's only for show.
 - `scenery.rs`: signs, lettering, flowers and soil for the cards.
-- `config.rs`: difficulties, levels, moles, HP, damage, escapes and mole timings. Don't hard-code
-  these anywhere else.
+- `config.rs`: difficulties, levels, garden shapes, moles, HP, damage, escapes and mole timings. Don't
+  hard-code these anywhere else.
 - `main.rs`: starts the tasks. If one fails, it stops the rest so the terminal is always reset.
 - `message_format.rs`: all message types. Other work depends on these, so say so if you change one.
 

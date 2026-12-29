@@ -9,10 +9,10 @@ use crate::animation::{
     BLADE_EDGE, CLEARED_FLOWER, CLEARED_PAINT, CLEARED_SIGN, COUNT_UP, DUST, EYES, EYES_GAP,
     FIRST_EYES, FLAG, FLOWER_GROWTH, GRIP, IMPACT_FRAME, IMPACT_FRAMES, LAST_SWING, LETTER_GAP,
     LETTER_RISE, LOST_PAINT, LOST_SIGN, MOON, MOW, NIGHT, NIGHTFALL, OLD_PAINT, OLD_WOOD,
-    OLD_WOOD_DARK, OLD_WOOD_LIGHT, PAINT, SHAFT, SIGN_FALL, SIGN_PUSH, SPADE_WAVE, START_ARRIVAL,
-    STRIPES, STUNNED_PART, SURRENDER, SURRENDER_RISE, SWING_FALL, SWING_LIFT, SWING_REST,
-    WHACKED_FRAME, WHACKED_FRAMES, WON_ARRIVAL, WON_FLOWERS, WON_PAINT, WON_SIGN, frame_at,
-    progress, settle, spring,
+    OLD_WOOD_DARK, OLD_WOOD_LIGHT, PAINT, SAUCEPAN_FRAME, SAUCEPAN_FRAMES, SHAFT, SIGN_FALL,
+    SIGN_PUSH, SPADE_WAVE, START_ARRIVAL, STRIPES, STUNNED_PART, SURRENDER, SURRENDER_RISE,
+    SWING_FALL, SWING_LIFT, SWING_REST, WHACKED_FRAME, WHACKED_FRAMES, WON_ARRIVAL, WON_FLOWERS,
+    WON_PAINT, WON_SIGN, frame_at, progress, settle, spring,
 };
 use crate::config::{Difficulty, NUM_LEVELS};
 use crate::game_display::{self, DIRT, FACE, FUR, GRASS, GameDisplay};
@@ -42,7 +42,11 @@ pub fn draw(
 ) -> Vec<Rect> {
     match *overlay {
         Overlay::Start { selected } => {
-            return draw_start(&mut Scene::new(buf, screen), selected, card);
+            let choices = draw_start(&mut Scene::new(buf, screen), selected, card);
+            if let Some(mouse) = card.mouse {
+                whacker_display::draw_aim(buf, screen, mouse);
+            }
+            return choices;
         }
         Overlay::LevelCleared { level } => {
             draw_cleared(&mut Scene::new(buf, garden), level, card);
@@ -59,11 +63,12 @@ pub fn draw(
 fn draw_moles(buf: &mut Buffer, area: Rect, moles: &[(f32, MoleLook)]) -> Vec<Rect> {
     let holes = (0..)
         .zip(moles)
-        .map(|(pos_x, &(mole_height, mole_look))| HoleSnapshot {
-            pos_x,
+        .map(|(i, &(mole_height, mole_look))| HoleSnapshot {
+            pos_x: 2 * i,
             pos_y: 0,
             mole_height,
             mole_look,
+            flying_saucepan: None,
         })
         .collect();
     let snapshot = BoardSnapshot {
@@ -150,7 +155,17 @@ fn draw_choices(
         Difficulty::Medium => MoleLook::Unhurt,
         Difficulty::Hard => MoleLook::InSaucepan,
     });
-    let moles: Vec<_> = card.mole_heights.into_iter().zip(looks).collect();
+    let mut moles: Vec<_> = card.mole_heights.into_iter().zip(looks).collect();
+    let since_landing = card
+        .whacked_for
+        .and_then(|elapsed| elapsed.checked_sub(SWING_FALL));
+    for (mole, difficulty) in moles.iter_mut().zip(Difficulty::ALL) {
+        if let Some(elapsed) = since_landing
+            && difficulty == selected
+        {
+            *mole = whacked_mole(elapsed, Duration::ZERO);
+        }
+    }
     let holes = draw_moles(scene.buf, area, &moles);
 
     let column = area.width / Difficulty::ALL.len() as u16;
@@ -172,11 +187,22 @@ fn draw_choices(
         choices.push(hole.union(plank).intersection(scene.area));
     }
 
-    // the spade hangs beside the mole's head, so as not to hide its face
     let hole = holes[0];
     let center = f32::from(area.x) + f32::from(area.width) * (2.0 * card.spade + 1.0) / 6.0;
-    let target = Position::new(center as u16 + hole.width / 5, hole.y + hole.height / 2);
-    whacker_display::draw(scene.buf, scene.area, &raised(target), hole.width * 5 / 8);
+    let middle = Position::new(center as u16, hole.y + hole.height / 2);
+    let spade = if let Some(elapsed) = card.whacked_for {
+        swing(middle, elapsed, Duration::ZERO)
+    } else {
+        // it hangs beside the mole's head, so as not to hide its face
+        raised(Position::new(middle.x + hole.width / 5, middle.y))
+    };
+    whacker_display::draw(scene.buf, scene.area, &spade, hole.width * 5 / 8);
+    let saucepan_frame = since_landing
+        .map(|elapsed| frame_at(elapsed, SAUCEPAN_FRAME))
+        .filter(|&frame| selected == Difficulty::Hard && frame < SAUCEPAN_FRAMES);
+    if let (Some(frame), Some(&hole)) = (saucepan_frame, holes.last()) {
+        game_display::draw_flying_saucepan(scene.buf, scene.area, hole, frame);
+    }
 
     let description_row = i32::from(hole.bottom()) + 4;
     scene.centered_text(description_row, describe(selected), Style::new().fg(PAINT));
@@ -443,7 +469,7 @@ fn draw_cleared(scene: &mut Scene, level: u32, card: &CardSnapshot) {
 
     if let Some(&hole) = holes.get(this_level as usize) {
         let target = Position::new(opening(hole).x, opening(hole).y - 1);
-        let spade = last_swing(target, card.age);
+        let spade = swing(target, card.age, LAST_SWING);
         whacker_display::draw(scene.buf, scene.area, &spade, hole.width.max(SMALL_SPADE));
     }
 
@@ -492,10 +518,10 @@ fn next_mole(idle_frame: u32) -> (f32, MoleLook) {
     }
 }
 
-// the swing that clears the level, with the same rhythm as the player's own
-fn last_swing(target: Position, age: Duration) -> WhackerSnapshot {
-    let landing = LAST_SWING + SWING_FALL;
-    let fallen = progress(age, LAST_SWING, SWING_FALL);
+// a swing with the same rhythm as the player's own
+fn swing(target: Position, age: Duration, start: Duration) -> WhackerSnapshot {
+    let landing = start + SWING_FALL;
+    let fallen = progress(age, start, SWING_FALL);
     let lifted = progress(age, landing + SWING_REST, SWING_LIFT);
     let frame = frame_at(age.saturating_sub(landing), IMPACT_FRAME);
     WhackerSnapshot {
@@ -773,7 +799,9 @@ fn draw_gloating_moles(scene: &mut Scene, area: Rect, risen: f32, idle_frame: u3
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::animation::{CLEARED_ARRIVAL, LOST_ARRIVAL, PEEK, SPADE_ENTRY, WOOD, WOOD_DARK};
+    use crate::animation::{
+        AIM, CLEARED_ARRIVAL, LOST_ARRIVAL, PEEK, SPADE_ENTRY, WOOD, WOOD_DARK,
+    };
 
     // the whole of an 80x24 terminal above the controls, and the garden inside its border
     const SCREEN: Rect = Rect::new(0, 0, 80, 23);
@@ -855,6 +883,67 @@ mod tests {
         }
         descriptions.dedup();
         assert_eq!(descriptions.len(), 3);
+    }
+
+    #[test]
+    fn the_mouse_is_marked_anywhere_on_the_start_screen_and_nowhere_on_the_cards() {
+        for screen in [SCREEN, Rect::new(0, 0, 30, 8)] {
+            for mouse in screen.positions() {
+                let overlay = start(Difficulty::Medium);
+                let mut card = arrived(&overlay, 0);
+                card.mouse = Some(mouse);
+                let mut buf = Buffer::empty(screen);
+
+                draw(&mut buf, screen, screen, &overlay, &card);
+
+                let marked: Vec<_> = screen.positions().filter(|p| buf[*p].bg == AIM).collect();
+                assert_eq!(marked, [mouse]);
+            }
+        }
+        for overlay in [CLEARED, WON, LOST] {
+            let mut card = arrived(&overlay, 0);
+            card.mouse = Some((20, 8).into());
+            let buf = drawn(&overlay, &card);
+            assert!(SCREEN.positions().all(|p| buf[p].bg != AIM));
+        }
+    }
+
+    #[test]
+    fn a_whacked_difficulty_is_stunned_while_the_other_moles_look_on() {
+        for (index, selected) in Difficulty::ALL.into_iter().enumerate() {
+            let overlay = start(selected);
+            let mut card = arrived(&overlay, 0);
+            // the spade is off the mole's face again by now
+            card.whacked_for = Some(SWING_FALL + SWING_REST + SWING_LIFT);
+            let mut buf = Buffer::empty(SCREEN);
+
+            let choices = draw(&mut buf, SCREEN, GARDEN, &overlay, &card);
+
+            for (i, &area) in choices.iter().enumerate() {
+                let is_stunned = text_in(&buf, area).contains('x');
+                assert_eq!(is_stunned, i == index, "{}", text(&buf));
+            }
+        }
+    }
+
+    #[test]
+    fn the_swing_that_starts_a_game_can_be_seen_coming_down_and_lifting() {
+        let overlay = start(Difficulty::Medium);
+        let at = |since| {
+            let mut card = arrived(&overlay, 0);
+            card.whacked_for = since;
+            drawn(&overlay, &card)
+        };
+        let moments = [
+            None,
+            Some(SWING_FALL / 2),
+            Some(SWING_FALL),
+            Some(SWING_FALL + SWING_REST + SWING_LIFT / 4),
+        ]
+        .map(at);
+        for (i, moment) in moments.iter().enumerate() {
+            assert!(!moments[..i].contains(moment), "moment {i}");
+        }
     }
 
     #[test]

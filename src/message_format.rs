@@ -26,7 +26,8 @@ pub enum GameEvent {
     MoleEscaped {
         name: String,
     },
-    Missed, // the whacker came down on nothing
+    Missed,       // the whacker came down on nothing
+    LevelCleared, // with another to come, once the player is ready
     Won,
     Lost,
 }
@@ -85,6 +86,8 @@ pub struct CardSnapshot {
     pub idle_frame: u32, // of what it does after that, while it waits
     pub spade: f32,      // the difficulty the spade is over, or part of the way between two of them
     pub mole_heights: [f32; 3], // the moles standing for Difficulty::ALL, from 0.0 to 1.0
+    pub whacked_for: Option<Duration>, // since the selected mole was whacked, to start the game
+    pub mouse: Option<Position>, // where a click would land, if that matters
 }
 
 impl Default for CardSnapshot {
@@ -94,6 +97,8 @@ impl Default for CardSnapshot {
             idle_frame: 0,
             spade: SPADE_ENTRY,
             mole_heights: [0.0; 3],
+            whacked_for: None,
+            mouse: None,
         }
     }
 }
@@ -165,10 +170,11 @@ pub struct BoardSnapshot {
 #[derive(Debug, Clone, Default)]
 // a hole's position on the board & how its mole looks
 pub struct HoleSnapshot {
-    pub pos_x: u16,
+    pub pos_x: u16, // in half holes, so neighbors are 2 apart
     pub pos_y: u16,
     pub mole_height: f32, // 0.0 (hidden) to 1.0 (fully up)
     pub mole_look: MoleLook,
+    pub flying_saucepan: Option<u32>, // the frame of its flight, if one's been knocked off here
 }
 
 // how a mole is taking it
@@ -181,12 +187,12 @@ pub enum MoleLook {
     Whacked {
         frame: u32,
     },
+    InSaucepan, // wearing it, as a helmet
     // only on the start screen & cards
     Blinking,
     Asleep {
         frame: u32,
     },
-    InSaucepan, // wearing it, as a helmet
     Smug,
 }
 
@@ -215,9 +221,10 @@ pub enum PanelOps {
 }
 
 // operations to be performed on Status or Debug panel contents
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum TextPanelOp {
     Append(TextEntry),
+    ReplaceLast(TextEntry), // rewrite the newest entry, leaving the rest alone
     Replace(TextEntry),
     Clear,
 }

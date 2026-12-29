@@ -8,13 +8,17 @@ use crate::animation::{
 use crate::config::Difficulty;
 use crate::message_format::{CardSnapshot, Overlay};
 
+use ratatui::layout::Position;
+
 use std::time::{Duration, Instant};
 
 #[derive(Debug)]
 pub struct Card {
     shown_at: Instant,
     arrival: Duration,
-    choice: Option<Choice>,     // only on the start screen
+    choice: Option<Choice>, // only on the start screen
+    whacked_at: Option<Instant>,
+    mouse: Option<Position>,
     pub snapshot: CardSnapshot, // how it looked at the last update
 }
 
@@ -48,8 +52,24 @@ impl Card {
             shown_at: now,
             arrival,
             choice,
+            whacked_at: None,
+            mouse: None,
             snapshot,
         }
+    }
+
+    // mark where the mouse is
+    pub fn point_at(&mut self, mouse: Option<Position>) {
+        self.mouse = mouse;
+    }
+
+    // bring the spade down on a difficulty's mole, wherever they both were
+    pub fn whack(&mut self, selected: Difficulty, now: Instant) {
+        self.choose(selected, now);
+        if let Some(choice) = &mut self.choice {
+            choice.move_time = Duration::ZERO; // progress() counts this as already done
+        }
+        self.whacked_at = Some(now);
     }
 
     // start moving to another difficulty from wherever everything is now
@@ -71,6 +91,10 @@ impl Card {
         if let Some(choice) = &self.choice {
             (self.snapshot.spade, self.snapshot.mole_heights) = choice.positions(now);
         }
+        self.snapshot.whacked_for = self
+            .whacked_at
+            .map(|whacked_at| now.saturating_duration_since(whacked_at));
+        self.snapshot.mouse = self.mouse;
         self.snapshot != old_snapshot
     }
 }
@@ -158,6 +182,36 @@ mod tests {
         card.update(now + CHOOSE * 2);
         assert_eq!(card.snapshot.spade, 0.0);
         assert_eq!(card.snapshot.mole_heights, [1.0, PEEK, PEEK]);
+    }
+
+    #[test]
+    fn whacking_a_difficulty_brings_its_mole_and_the_spade_together_at_once() {
+        let now = Instant::now();
+        let mut card = Card::new(START, now);
+        card.update(now);
+
+        // even before anything has arrived
+        card.whack(Difficulty::Hard, now);
+
+        assert!(card.update(now));
+        assert_eq!(card.snapshot.whacked_for, Some(Duration::ZERO));
+        assert_eq!(card.snapshot.spade, 2.0);
+        assert_eq!(card.snapshot.mole_heights[2], 1.0);
+        card.update(now + TINY_TIME);
+        assert_eq!(card.snapshot.whacked_for, Some(TINY_TIME));
+    }
+
+    #[test]
+    fn it_changes_when_the_mouse_moves() {
+        let now = Instant::now();
+        let mut card = Card::new(START, now);
+        card.update(now);
+
+        card.point_at(Some((3, 4).into()));
+
+        assert!(card.update(now));
+        assert_eq!(card.snapshot.mouse, Some((3, 4).into()));
+        assert!(!card.update(now));
     }
 
     #[test]
