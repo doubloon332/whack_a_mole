@@ -1,7 +1,9 @@
 // Table - where a bot sits down to play: the real game & its real drawing, on a simulated clock
 
 use crate::game::{GAME_TICK_DURATION_IN_MILLIS, Game};
-use crate::message_format::{BoardLayout, BoardSnapshot, GameEvent, Overlay, RenderMessage};
+use crate::message_format::{
+    BoardLayout, BoardSnapshot, GameEvent, MoleLook, Overlay, RenderMessage,
+};
 use crate::mole::Mole;
 use crate::renderer::Screen;
 
@@ -10,7 +12,7 @@ use rand::SeedableRng;
 use rand::rngs::SmallRng;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use ratatui::layout::Position;
+use ratatui::layout::{Position, Rect};
 use tokio::sync::{mpsc, watch};
 
 use std::iter;
@@ -32,6 +34,17 @@ pub struct Table {
     event_rx: mpsc::Receiver<GameEvent>,
     layout_tx: watch::Sender<BoardLayout>,
     shutdown_rx: watch::Receiver<bool>,
+    skips_pictures: bool,
+    // the holes with one & how much of its mole was showing, or None to draw again whatever happens
+    drawn_saucepans: Option<Vec<(usize, u16)>>,
+}
+
+// how many lines of a mole can be seen, going by where its hole was drawn; a line shows once it's half
+// way out, and all but the smallest holes have a mound in front that takes up one more
+pub fn lines_showing(mole_height: f32, hole: Rect) -> u16 {
+    let has_front = hole.height > 2;
+    let lines = hole.height - u16::from(has_front);
+    (mole_height * f32::from(lines)).round() as u16
 }
 
 impl Table {
@@ -56,9 +69,33 @@ impl Table {
             event_rx,
             layout_tx,
             shutdown_rx,
+            skips_pictures: false,
+            drawn_saucepans: None,
         };
         table.tick().await;
         table
+    }
+
+    // Most of the time a game takes is spent drawing. For a player who only needs to know where things
+    // are, this skips every picture that would leave them where they were.
+    pub fn skipping_pictures(mut self) -> Self {
+        self.skips_pictures = true;
+        self
+    }
+
+    // whether there's been a card up, which also covers new levels, or a saucepan has moved
+    fn layout_is_out_of_date(&mut self) -> bool {
+        let layout = self.layout();
+        let has_card = self.overlay().is_some() || layout.overlay.is_some();
+        let holes = self.board().holes.iter().zip(&layout.holes);
+        let saucepans = holes
+            .enumerate()
+            .filter(|(_, (hole, _))| hole.mole_look == MoleLook::InSaucepan)
+            .map(|(i, (hole, &area))| (i, lines_showing(hole.mole_height, area)))
+            .collect();
+        drop(layout);
+        let old_saucepans = self.drawn_saucepans.replace(saucepans);
+        has_card || self.drawn_saucepans != old_saucepans
     }
 
     // let one tick of the game go by & draw it, returning what happened
@@ -71,7 +108,7 @@ impl Table {
         while let Ok(message) = self.render_rx.try_recv() {
             self.screen.apply(message);
         }
-        if self.screen.needs_draw() {
+        if self.screen.needs_draw() && (!self.skips_pictures || self.layout_is_out_of_date()) {
             let layout = self
                 .screen
                 .draw(&mut self.terminal)
@@ -110,6 +147,7 @@ impl Table {
 
     pub fn resize(&mut self, width: u16, height: u16) {
         self.terminal.backend_mut().resize(width, height);
+        self.drawn_saucepans = None;
         self.send(Event::Resize(width, height));
     }
 
@@ -154,6 +192,10 @@ impl Table {
 mod tests {
     use super::*;
     use crate::config::Difficulty;
+    use crate::game::init_holes;
+    use crate::game_display::GameDisplay;
+    use crate::message_format::HoleSnapshot;
+    use ratatui::buffer::Buffer;
 
     async fn table_at_level_one(seed: u64) -> Table {
         let mut table = Table::new(seed, 80, 24).await;
@@ -243,6 +285,76 @@ mod tests {
         assert!(events.contains(&GameEvent::LevelCleared), "{events:?}");
         assert_eq!(events, play_for_a_minute(1).await);
         assert_ne!(events, play_for_a_minute(2).await);
+    }
+
+    #[test]
+    fn counts_the_lines_of_a_mole_that_are_really_drawn_at_every_size() {
+        for (width, height) in [
+            (3, 1),
+            (5, 2),
+            (8, 2),
+            (46, 14),
+            (70, 25),
+            (94, 32),
+            (118, 39),
+        ] {
+            for num_holes in [1, 8, 15, 25] {
+                let garden = Rect::new(0, 0, width, height);
+                let draw = |mole_height| {
+                    let holes = init_holes(num_holes).into_iter().map(|hole| HoleSnapshot {
+                        pos_x: hole.pos_x,
+                        pos_y: hole.pos_y,
+                        mole_height,
+                        ..HoleSnapshot::default()
+                    });
+                    let board = BoardSnapshot {
+                        holes: holes.collect(),
+                        ..BoardSnapshot::default()
+                    };
+                    let mut buf = Buffer::empty(garden);
+                    let layout = GameDisplay::new().draw(&mut buf, garden, &board);
+                    (buf, layout.holes[0])
+                };
+                let mut last = draw(0.0);
+                for step in 1..=100 {
+                    let heights = [step - 1, step].map(|step| step as f32 / 100.0);
+                    let next = draw(heights[1]);
+                    let [before, after] = heights.map(|height| lines_showing(height, next.1));
+                    let context = format!("{num_holes} holes on {garden}, {heights:?}");
+                    assert_eq!(before != after, last.0 != next.0, "{context}");
+                    last = next;
+                }
+            }
+        }
+    }
+
+    // moles on Hard have saucepans, which are the only part of the layout that moves
+    #[tokio::test]
+    async fn skipping_pictures_changes_nothing_a_player_can_tell() {
+        let mut tables = [
+            Table::new(1, 80, 24).await,
+            Table::new(1, 80, 24).await.skipping_pictures(),
+        ];
+        for tick in 0..2000 {
+            let mut seen = vec![];
+            for table in &mut tables {
+                match tick {
+                    10 => table.press(KeyCode::Char('3')),
+                    20 => table.press(KeyCode::Enter),
+                    1000 => table.resize(120, 40),
+                    1500 => table.resize(160, 50),
+                    _ if tick % 15 == 0 && table.overlay().is_none() => {
+                        let is_up = |hole: &HoleSnapshot| hole.mole_height > 0.5;
+                        let up = table.board().holes.iter().position(is_up);
+                        table.click(middle(table, up.unwrap_or(0)));
+                    }
+                    _ => {}
+                }
+                let events = table.tick().await;
+                seen.push((events, table.layout().clone(), table.overlay()));
+            }
+            assert_eq!(seen[0], seen[1], "tick {tick}");
+        }
     }
 
     #[tokio::test]
