@@ -717,7 +717,23 @@ mod tests {
     }
 
     #[test]
-    fn stars_circle_a_whacked_mole_once_the_sparks_clear_and_stay_in_the_garden() {
+    fn stars_move_around_a_whacked_mole_with_every_frame() {
+        let star_spots = |frame| {
+            let mut snapshot = board(8, |_| 1.0);
+            snapshot.holes[3].mole_look = MoleLook::Whacked { frame };
+            let buf = draw_buffer(GARDEN, &snapshot);
+            let is_star = |p: &Position| STARS.contains(&buf[*p].fg);
+            GARDEN.positions().filter(is_star).collect::<Vec<_>>()
+        };
+
+        for frame in FIRST_STAR_FRAME..WHACKED_FRAMES {
+            assert!(!star_spots(frame).is_empty(), "frame {frame}");
+            assert_ne!(star_spots(frame), star_spots(frame - 1), "frame {frame}");
+        }
+    }
+
+    #[test]
+    fn stars_appear_a_few_frames_after_a_whack_and_stay_in_the_garden() {
         let is_star = |cell: &&ratatui::buffer::Cell| ["*", "+"].contains(&cell.symbol());
         for (width, height) in [(46, 14), (70, 25), (3, 3)] {
             for frame in 0..WHACKED_FRAMES {

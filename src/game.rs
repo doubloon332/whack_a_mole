@@ -306,8 +306,19 @@ impl Game {
         }
     }
 
-    // queue the current board to be sent to the Renderer on the next tick
+    // queue the current board to be sent to the Renderer on the next tick, in place of any board
+    // still waiting, as that one is already out of date
     fn queue_board_update(&mut self) {
+        self.panel_update_buffer.retain(|message| {
+            !matches!(
+                message,
+                RenderMessage::Panel(PanelUpdate {
+                    target: PanelKind::Game,
+                    ..
+                })
+            )
+        });
+
         let mut holes: Vec<HoleSnapshot> = self
             .holes
             .iter()
@@ -623,6 +634,28 @@ mod tests {
             );
             let whacker = board.whacker.unwrap();
             assert_eq!((whacker.lift, whacker.impact), (1.0, None));
+        }
+    }
+
+    #[test]
+    fn a_rebuilt_board_or_whacked_mole_never_shows_the_last_swing() {
+        let actions: [fn(&mut Game); 3] = [
+            |game| press(game, '['),
+            |game| press(game, ']'),
+            |game| click(game, 2),
+        ];
+        for action in actions {
+            // the first hit has just landed, and one more will finish the mole off
+            let mut game = raised_game();
+            click(&mut game, 2);
+            assert!(landing(&mut game).hit);
+            game.panel_update_buffer.clear();
+
+            action(&mut game);
+            game.update_board(Instant::now());
+
+            assert_eq!(game.panel_update_buffer.len(), 1);
+            assert_eq!(last_board(&game).whacker.unwrap().impact, None);
         }
     }
 
