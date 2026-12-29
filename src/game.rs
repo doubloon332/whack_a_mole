@@ -1,10 +1,12 @@
 // Game - manages the game state, i.e. moles, whacker, gameboard, run loop, etc
 
-use crate::config::GameConfig;
+use crate::animation::START_DELAY;
+use crate::card::Card;
+use crate::config::{Difficulty, GARDEN_ROWS, GameConfig, MIN_MOLES, NUM_LEVELS};
 use crate::hole::Hole;
 use crate::message_format::{
-    BoardLayout, BoardSnapshot, GameEvent, GamePanelOp, HoleSnapshot, PanelKind, PanelOps,
-    PanelUpdate, RenderMessage,
+    BoardLayout, BoardSnapshot, GameEvent, GamePanelOp, HoleSnapshot, Overlay, PanelKind, PanelOps,
+    PanelUpdate, RenderMessage, is_same_card,
 };
 use crate::mole::{Mole, MoleStage};
 use crate::whacker::Whacker;
@@ -31,15 +33,9 @@ use rand::seq::IteratorRandom;
 // game clock interval, short enough that the tallest mole art never skips a line
 pub const GAME_TICK_DURATION_IN_MILLIS: u64 = 16;
 
-// row of 3, row of 2, row of 3, like the classic
-// by default 1 mole per hole, but could change
-//  (if moles travel between holes eventually)
-const GAME_DEFAULT_NUM_MOLES: u64 = 8;
-const GAME_DEFAULT_NUM_HOLES: u64 = 8;
 // the maximum is the most that fit an 80x24 terminal with a mound around every hole
-const MIN_MOLES: u64 = 5;
 const MAX_MOLES: u64 = 25;
-pub const MIN_HOLES: u64 = 5;
+pub const MIN_HOLES: u64 = MIN_MOLES;
 pub const MAX_HOLES: u64 = 25;
 
 const MOLE_NAME_FILE: &str = "./mole_names.txt";
@@ -48,8 +44,15 @@ const MOLE_NAME_FILE: &str = "./mole_names.txt";
 pub struct Game {
     exit: bool,
     tick_duration: u64,
+    difficulty: Difficulty,
+    level: u32,
+    overlay: Option<Overlay>, // the card on show; the game only runs while there isn't one
+    card: Card,               // how that card is animated
+    starts_at: Option<Instant>, // once a difficulty has been chosen on the start card
     config: GameConfig,
     score: u32,
+    level_start_score: u32,
+    whacks: u32,
     escapes: u32,
     pub num_moles: u64,
     pub num_holes: u64,
@@ -68,23 +71,36 @@ pub struct Game {
 impl Game {
     // create a new game
     pub fn new(
-        config: GameConfig,
         game_tx: mpsc::Sender<RenderMessage>,
         event_tx: mpsc::Sender<GameEvent>,
         layout_rx: watch::Receiver<BoardLayout>,
         quit_tx: watch::Sender<bool>,
     ) -> Self {
+        let difficulty = Difficulty::default();
+        let config = GameConfig::for_level(difficulty, 1);
         Self {
             exit: false,
             tick_duration: GAME_TICK_DURATION_IN_MILLIS,
+            difficulty,
+            level: 1,
+            overlay: None,
+            card: Card::new(
+                Overlay::Start {
+                    selected: difficulty,
+                },
+                Instant::now(),
+            ),
+            starts_at: None,
             score: 0,
+            level_start_score: 0,
+            whacks: 0,
             escapes: 0,
-            num_moles: GAME_DEFAULT_NUM_MOLES,
-            num_holes: GAME_DEFAULT_NUM_HOLES,
-            moles: init_moles(GAME_DEFAULT_NUM_MOLES, &config),
+            num_moles: config.num_moles,
+            num_holes: config.num_moles,
+            moles: init_moles(config.num_moles, &config),
+            holes: init_holes(config.num_moles),
             config,
             mole_names: read_mole_names(MOLE_NAME_FILE),
-            holes: init_holes(GAME_DEFAULT_NUM_HOLES),
             whacker: Whacker::default(),
             render_tx: game_tx,
             event_tx,
@@ -103,8 +119,47 @@ impl Game {
             self.num_holes
         );
         self.name_and_assign_moles();
+        self.show_overlay(Overlay::Start {
+            selected: self.difficulty,
+        });
+    }
+
+    // stop the game & show a card until the player moves on
+    fn show_overlay(&mut self, overlay: Overlay) {
+        self.overlay = Some(overlay);
+        self.card = Card::new(overlay, Instant::now());
+        self.whacker.stop_swing();
+        self.panel_update_buffer
+            .push(RenderMessage::Overlay(self.overlay));
         self.queue_board_update();
-        self.event_buffer.push(GameEvent::LevelStarted { level: 1 });
+    }
+
+    // whack a difficulty's mole on the start card, to start a game once it has reacted
+    fn choose(&mut self, difficulty: Difficulty) {
+        self.select(difficulty);
+        let now = Instant::now();
+        self.card.whack(difficulty, now);
+        self.starts_at = Some(now + START_DELAY);
+    }
+
+    fn start_game(&mut self, difficulty: Difficulty) {
+        self.starts_at = None;
+        self.difficulty = difficulty;
+        self.score = 0;
+        self.start_level(1);
+    }
+
+    // take away any card & start a level, keeping the score so far
+    fn start_level(&mut self, level: u32) {
+        self.level = level;
+        self.level_start_score = self.score;
+        self.config = GameConfig::for_level(self.difficulty, level);
+        self.num_moles = self.config.num_moles;
+        self.num_holes = self.config.num_moles;
+        self.overlay = None;
+        self.panel_update_buffer.push(RenderMessage::Overlay(None));
+        self.replace_board();
+        self.event_buffer.push(GameEvent::LevelStarted { level });
     }
 
     pub async fn run(mut self) -> Result<(), io::Error> {
@@ -139,11 +194,19 @@ impl Game {
     }
 
     pub async fn update_game_display(&mut self) -> Result<(), io::Error> {
-        for item in self.panel_update_buffer.drain(..) {
-            if self.render_tx.send(item).await.is_err() {
-                panic!("Render receiver dropped, quitting!")
-            };
+        if self.panel_update_buffer.is_empty() {
+            return Ok(());
         }
+        // sent as one, so that a card is never drawn without its board or the other way round
+        let messages = std::mem::take(&mut self.panel_update_buffer);
+        if self
+            .render_tx
+            .send(RenderMessage::Tick(messages))
+            .await
+            .is_err()
+        {
+            panic!("Render receiver dropped, quitting!")
+        };
         Ok(())
     }
 
@@ -172,9 +235,21 @@ impl Game {
     }
 
     fn handle_mouse_event(&mut self, mouse_event: MouseEvent) {
-        // the whacker is only redrawn on the next tick, however many times the mouse moves before then
+        // the whacker is only redrawn on the next tick, however many times the mouse moves before then,
+        // and not at all while a card is up, but it has to be in the right place afterwards
         let position = Position::new(mouse_event.column, mouse_event.row);
         self.whacker.move_to(position);
+        // the player can't have aimed at something that hasn't been drawn yet
+        if !is_same_card(self.layout_rx.borrow().overlay, self.overlay) {
+            return;
+        }
+        if let Some(overlay) = self.overlay {
+            self.handle_overlay_mouse(overlay, mouse_event);
+            return;
+        }
+        if self.finishing_level() {
+            return;
+        }
 
         let in_garden = self.layout_rx.borrow().garden.contains(position);
         if in_garden && mouse_event.kind == MouseEventKind::Down(MouseButton::Left) {
@@ -199,8 +274,7 @@ impl Game {
         }
 
         let damage = self.config.whacker_damage;
-        mole.hp = mole.hp.saturating_sub(damage);
-        mole.last_hit_at = Some(now);
+        mole.hit(damage, now);
         self.event_buffer.push(GameEvent::MoleHit {
             name: mole.name.clone(),
             damage,
@@ -211,6 +285,7 @@ impl Game {
                 name: mole.name.clone(),
             });
             self.score = self.score.saturating_add(self.config.points_per_whack);
+            self.whacks += 1;
             let name = self.get_mole_name();
             self.moles[index].replace_whacked(&self.config, name, now);
             self.queue_board_update();
@@ -226,59 +301,97 @@ impl Game {
 
     // handle keypresses (from ratatui example code)
     fn handle_key_event(&mut self, key_event: KeyEvent) {
-        match key_event.code {
-            KeyCode::Char('q' | 'Q') => self.shutdown(),
-            KeyCode::Char('[') => {
-                if self.num_moles > MIN_MOLES {
-                    tracing::info!(
-                        "Decreasing number of moles from {} to {}",
-                        self.num_moles,
-                        self.num_moles - 1
-                    );
-                    self.num_moles -= 1;
-                    tracing::info!(
-                        "Decreasing number of holes from {} to {}",
-                        self.num_holes,
-                        self.num_holes - 1
-                    );
-                    self.num_holes -= 1;
-                    self.rebuild_board();
-                } else {
-                    tracing::info!(
-                        "Tried to decrease number of moles but already at {} minimum!",
-                        MIN_MOLES
-                    )
-                }
+        if let KeyCode::Char('q' | 'Q') = key_event.code {
+            self.shutdown();
+        } else if let Some(overlay) = self.overlay {
+            self.handle_overlay_key(overlay, key_event.code);
+        }
+    }
+
+    // keys while a card is up
+    fn handle_overlay_key(&mut self, overlay: Overlay, key: KeyCode) {
+        if self.starts_at.is_some() {
+            return; // the choice has been made
+        }
+        match (overlay, key) {
+            (Overlay::Start { selected }, KeyCode::Enter) => self.choose(selected),
+            (Overlay::LevelCleared { level }, KeyCode::Enter) => self.start_level(level + 1),
+            (Overlay::Won { .. } | Overlay::Lost { .. }, KeyCode::Enter) => {
+                self.show_overlay(Overlay::Start {
+                    selected: self.difficulty,
+                });
             }
-            KeyCode::Char(']') => {
-                if self.num_moles < MAX_MOLES {
-                    tracing::info!(
-                        "Increasing number of moles from {} to {}",
-                        self.num_moles,
-                        self.num_moles + 1
-                    );
-                    self.num_moles += 1;
-                    tracing::info!(
-                        "Increasing number of holes from {} to {}",
-                        self.num_holes,
-                        self.num_holes + 1
-                    );
-                    self.num_holes += 1;
-                    self.rebuild_board();
-                } else {
-                    tracing::info!(
-                        "Tried to increase number of moles but already at {} maximun!",
-                        MAX_MOLES
-                    )
-                }
-            }
+            (Overlay::Start { selected }, _) => self.handle_choosing_key(selected, key),
             _ => {}
         }
     }
 
+    // arrows & number keys on the start card
+    fn handle_choosing_key(&mut self, selected: Difficulty, key: KeyCode) {
+        let current = Difficulty::ALL.iter().position(|d| *d == selected);
+        let chosen = match key {
+            KeyCode::Left | KeyCode::Up => current.and_then(|i| i.checked_sub(1)),
+            KeyCode::Right | KeyCode::Down => current.map(|i| i + 1),
+            KeyCode::Char('1') => Some(0),
+            KeyCode::Char('2') => Some(1),
+            KeyCode::Char('3') => Some(2),
+            _ => None,
+        };
+        if let Some(&difficulty) = chosen.and_then(|i| Difficulty::ALL.get(i)) {
+            self.select(difficulty);
+        }
+    }
+
+    // select a difficulty on the start card, unless it already is
+    fn select(&mut self, selected: Difficulty) {
+        let overlay = Some(Overlay::Start { selected });
+        if self.overlay != overlay {
+            self.overlay = overlay;
+            self.card.choose(selected, Instant::now());
+            self.panel_update_buffer
+                .push(RenderMessage::Overlay(overlay));
+        }
+    }
+
+    // the mouse while a card is up; only the start card has anything to point at
+    fn handle_overlay_mouse(&mut self, overlay: Overlay, mouse_event: MouseEvent) {
+        let Overlay::Start { .. } = overlay else {
+            return;
+        };
+        if self.starts_at.is_some() {
+            return;
+        }
+        let position = Position::new(mouse_event.column, mouse_event.row);
+        let Some(difficulty) = self.layout_rx.borrow().choice_at(position) else {
+            return;
+        };
+        match mouse_event.kind {
+            MouseEventKind::Down(MouseButton::Left) => self.choose(difficulty),
+            MouseEventKind::Moved | MouseEventKind::Drag(_) => self.select(difficulty),
+            _ => {}
+        }
+    }
+
+    // restart the level with a different number of moles & holes, or as near to it as fits
+    #[allow(dead_code)] // nothing sets this yet; it's kept for custom games
+    fn set_num_moles(&mut self, num_moles: u64) {
+        let num_moles = num_moles.clamp(MIN_MOLES, MAX_MOLES);
+        if num_moles == self.num_moles {
+            return;
+        }
+        tracing::info!(
+            "Changing number of moles & holes from {} to {num_moles}",
+            self.num_moles
+        );
+        self.num_moles = num_moles;
+        self.num_holes = num_moles;
+        self.score = self.level_start_score;
+        self.replace_board();
+    }
+
     // replace all moles & holes to match the current counts
-    fn rebuild_board(&mut self) {
-        self.score = 0;
+    fn replace_board(&mut self) {
+        self.whacks = 0;
         self.escapes = 0;
         self.moles = init_moles(self.num_moles, &self.config);
         self.holes = init_holes(self.num_holes);
@@ -287,10 +400,54 @@ impl Game {
         self.queue_board_update();
     }
 
+    fn finishing_level(&self) -> bool {
+        self.overlay.is_none() && self.whacks >= self.config.whacks_to_clear
+    }
+
+    fn has_lost(&self) -> bool {
+        self.escapes >= self.config.max_escapes
+    }
+
     // move the whacker & every mole on to the present, telling the Renderer if anything changed
     fn update_board(&mut self, now: Instant) {
+        if let Some(overlay) = self.overlay {
+            if let Overlay::Start { selected } = overlay {
+                if self.starts_at.is_some_and(|starts_at| now >= starts_at) {
+                    self.start_game(selected);
+                    return;
+                }
+                self.card.point_at(self.whacker.mouse());
+            }
+            if self.card.update(now) {
+                self.panel_update_buffer
+                    .push(RenderMessage::Card(self.card.snapshot));
+            }
+            return;
+        }
         let garden = self.layout_rx.borrow().garden;
         let mut board_changed = self.whacker.update(now, garden);
+        // The click settles the level before this tick's escapes. Only finish the reactions.
+        if self.finishing_level() {
+            for mole in &mut self.moles {
+                if mole.stage == MoleStage::Whacked {
+                    mole.update(now);
+                } else {
+                    mole.update_saucepan(now);
+                }
+            }
+            if self.whacker.is_swinging()
+                || self.moles.iter().any(|m| m.stage == MoleStage::Whacked)
+            {
+                self.queue_board_update();
+            } else if self.level == NUM_LEVELS {
+                self.event_buffer.push(GameEvent::Won);
+                self.show_overlay(Overlay::Won { score: self.score });
+            } else {
+                self.event_buffer.push(GameEvent::LevelCleared);
+                self.show_overlay(Overlay::LevelCleared { level: self.level });
+            }
+            return;
+        }
         for mole in &mut self.moles {
             let update = mole.update(now);
             board_changed |= update.looks_changed || update.escapes > 0;
@@ -301,7 +458,13 @@ impl Game {
                 });
             }
         }
-        if board_changed {
+        if self.has_lost() {
+            self.event_buffer.push(GameEvent::Lost);
+            self.show_overlay(Overlay::Lost {
+                level: self.level,
+                score: self.score,
+            });
+        } else if board_changed {
             self.queue_board_update();
         }
     }
@@ -332,6 +495,7 @@ impl Game {
             let hole = &mut holes[mole.hole_index];
             hole.mole_height = mole.height;
             hole.mole_look = mole.look;
+            hole.flying_saucepan = mole.flying_saucepan;
         }
 
         self.panel_update_buffer
@@ -339,11 +503,14 @@ impl Game {
                 target: PanelKind::Game,
                 op: PanelOps::Game(GamePanelOp::Replace(BoardSnapshot {
                     holes,
+                    level: self.level,
+                    whacks: self.whacks,
+                    whacks_to_clear: self.config.whacks_to_clear,
                     score: self.score,
                     escapes: self.escapes,
                     max_escapes: self.config.max_escapes,
                     points_per_whack: self.config.points_per_whack,
-                    whacker: self.whacker.snapshot,
+                    whacker: self.whacker.snapshot.filter(|_| self.overlay.is_none()),
                 })),
             }));
     }
@@ -416,37 +583,18 @@ fn init_moles(num_moles: u64, config: &GameConfig) -> Vec<Mole> {
     (0..num_moles).map(|_| Mole::new(config)).collect()
 }
 
-// generate holes
+// generate holes, with each row centered on the widest one
 pub fn init_holes(num_holes: u64) -> Vec<Hole> {
     tracing::info!("Generating {} holes", num_holes);
 
-    // top row width in holes - total number squared & rounded up
-    let holes_wide = (num_holes as f64).sqrt().ceil() as u16;
+    let rows = GARDEN_ROWS[num_holes as usize];
+    let widest = rows.iter().copied().max().unwrap_or(0);
     let mut holes = vec![];
-
-    let mut x_count = 0;
-    let mut y_count = 0;
-    let mut odd_row = true;
-
-    // create new holes with x/y logical position on the game board
-    for n in 0..num_holes {
-        holes.push(Hole::new(x_count, y_count));
-        tracing::debug!(
-            "Assigned hole #{} to x/y position {}/{}",
-            n,
-            x_count,
-            y_count
-        );
-        if (odd_row && x_count == holes_wide - 1) {
-            x_count = 0;
-            y_count += 1;
-            odd_row = false;
-        } else if (!odd_row && x_count == holes_wide - 2) {
-            x_count = 0;
-            y_count += 1;
-            odd_row = true;
-        } else {
-            x_count += 1;
+    for (y, &width) in (0..).zip(rows) {
+        for i in 0..width {
+            let x = widest - width + 2 * i;
+            tracing::debug!("Assigned hole #{} to x/y position {}/{}", holes.len(), x, y);
+            holes.push(Hole::new(x, y));
         }
     }
     holes
@@ -464,23 +612,42 @@ fn read_mole_names(filename: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::animation::{SWING_FALL, WHACKED_FRAME, WHACKED_FRAMES, WINCE};
+    use crate::animation::{SAUCEPAN_FRAME, SWING_FALL, WHACKED_FRAME, WHACKED_FRAMES, WINCE};
     use crate::message_format::{Impact, MoleLook};
     use ratatui::layout::Rect;
     use std::collections::HashSet;
 
+    // Hard starts with the eight holes used in the layout tests, but these moles have no saucepans, so
+    // two hits are enough
     fn new_game() -> Game {
+        let mut game = waiting_game();
+        game.start_game(Difficulty::Hard);
+        game.config.has_saucepans = false;
+        game.config.mole_hp = 100;
+        for mole in &mut game.moles {
+            let stage_ends_at = mole.stage_ends_at;
+            *mole = Mole {
+                name: mole.name.clone(),
+                hole_index: mole.hole_index,
+                stage_ends_at,
+                ..Mole::new(&game.config)
+            };
+        }
+        game
+    }
+
+    // let the mole chosen on the start card finish reacting
+    fn finish_choosing(game: &mut Game) {
+        game.update_board(Instant::now() + START_DELAY);
+    }
+
+    // a game that's still showing the start card
+    fn waiting_game() -> Game {
         let (render_tx, _) = mpsc::channel(1);
         let (event_tx, _) = mpsc::channel(1);
         let (_, layout_rx) = watch::channel(BoardLayout::default());
         let (shutdown_tx, _) = watch::channel(false);
-        let mut game = Game::new(
-            GameConfig::default(),
-            render_tx,
-            event_tx,
-            layout_rx,
-            shutdown_tx,
-        );
+        let mut game = Game::new(render_tx, event_tx, layout_rx, shutdown_tx);
         game.init();
         game
     }
@@ -493,6 +660,7 @@ mod tests {
         game.layout_rx = watch::channel(BoardLayout {
             garden: Rect::new(1, 1, 20, 10),
             holes: vec![Rect::new(1, 1, 5, 3)],
+            ..BoardLayout::default()
         })
         .1;
         game.event_buffer.clear();
@@ -520,6 +688,553 @@ mod tests {
         assert_eq!(game.moles[0].stage, MoleStage::Up);
         game.panel_update_buffer.clear();
         game
+    }
+
+    // the start card, with the difficulties drawn side by side
+    fn choosing_game() -> Game {
+        let mut game = waiting_game();
+        game.layout_rx = watch::channel(BoardLayout {
+            garden: Rect::new(0, 0, 30, 10),
+            choices: (0..3).map(|i| Rect::new(i * 10, 0, 8, 5)).collect(),
+            overlay: game.overlay,
+            ..BoardLayout::default()
+        })
+        .1;
+        game.panel_update_buffer.clear();
+        game
+    }
+
+    fn selected(game: &Game) -> Difficulty {
+        match game.overlay {
+            Some(Overlay::Start { selected }) => selected,
+            other => panic!("expected the start card, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn arrows_move_the_selection_and_stop_at_the_ends() {
+        use Difficulty::*;
+        for (back, forward) in [
+            (KeyCode::Left, KeyCode::Right),
+            (KeyCode::Up, KeyCode::Down),
+        ] {
+            let mut game = choosing_game();
+            for (key, expected) in [
+                (forward, Hard),
+                (forward, Hard),
+                (back, Medium),
+                (back, Easy),
+                (back, Easy),
+            ] {
+                game.handle_key_event(key.into());
+                assert_eq!(selected(&game), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn number_keys_select_a_difficulty_without_starting() {
+        let mut game = choosing_game();
+        for (key, difficulty) in ['3', '1', '2'].into_iter().zip([
+            Difficulty::Hard,
+            Difficulty::Easy,
+            Difficulty::Medium,
+        ]) {
+            press(&mut game, key);
+            assert_eq!(selected(&game), difficulty);
+        }
+        for key in ['0', '4', 'x'] {
+            press(&mut game, key);
+            assert_eq!(selected(&game), Difficulty::Medium);
+        }
+    }
+
+    #[test]
+    fn moving_the_mouse_over_a_difficulty_selects_it_and_tells_the_renderer_once() {
+        let mut game = choosing_game();
+
+        for column in [22, 23, 24] {
+            mouse(&mut game, MouseEventKind::Moved, column, 2);
+        }
+        mouse(&mut game, MouseEventKind::Moved, 9, 2); // between two of them
+
+        assert_eq!(selected(&game), Difficulty::Hard);
+        assert!(matches!(
+            game.panel_update_buffer[..],
+            [RenderMessage::Overlay(Some(Overlay::Start {
+                selected: Difficulty::Hard
+            }))]
+        ));
+    }
+
+    #[test]
+    fn only_a_left_click_on_a_difficulty_starts_it() {
+        let mut game = choosing_game();
+        click(&mut game, 9);
+        mouse(&mut game, MouseEventKind::Down(MouseButton::Left), 2, 8);
+        mouse(&mut game, MouseEventKind::Down(MouseButton::Right), 2, 2);
+        assert!(game.overlay.is_some());
+        assert!(game.event_buffer.is_empty());
+
+        click(&mut game, 2);
+        finish_choosing(&mut game);
+
+        assert_eq!(game.overlay, None);
+        assert_eq!(game.difficulty, Difficulty::Easy);
+    }
+
+    #[test]
+    fn the_chosen_mole_is_whacked_before_the_game_starts() {
+        let choose: [fn(&mut Game); 2] = [
+            |game| click(game, 22),
+            |game| {
+                press(game, '3');
+                game.handle_key_event(KeyCode::Enter.into());
+            },
+        ];
+        for choose in choose {
+            let mut game = choosing_game();
+            let before = Instant::now();
+            choose(&mut game);
+
+            // nothing changes its mind now
+            click(&mut game, 2);
+            mouse(&mut game, MouseEventKind::Moved, 2, 2);
+            press(&mut game, '1');
+            game.handle_key_event(KeyCode::Enter.into());
+            game.update_board(before + START_DELAY - Duration::from_millis(1));
+
+            assert_eq!(selected(&game), Difficulty::Hard);
+            assert!(game.card.snapshot.whacked_for.is_some());
+            assert!(game.event_buffer.is_empty(), "no level has started");
+
+            finish_choosing(&mut game);
+
+            assert_eq!(game.overlay, None);
+            assert_eq!(game.difficulty, Difficulty::Hard);
+            assert_eq!(game.event_buffer, [GameEvent::LevelStarted { level: 1 }]);
+        }
+    }
+
+    #[test]
+    fn the_start_card_can_be_used_again_after_a_game() {
+        let mut game = choosing_game();
+        click(&mut game, 2);
+        finish_choosing(&mut game);
+        game.show_overlay(Overlay::Start {
+            selected: Difficulty::Easy,
+        });
+
+        press(&mut game, '3');
+        game.update_board(Instant::now() + START_DELAY);
+
+        assert_eq!(selected(&game), Difficulty::Hard);
+    }
+
+    #[test]
+    fn the_start_card_knows_where_the_mouse_is() {
+        let mut game = choosing_game();
+        mouse(&mut game, MouseEventKind::Moved, 9, 7);
+
+        game.update_board(Instant::now());
+
+        let mouse = Some(Position::new(9, 7));
+        assert_eq!(game.card.snapshot.mouse, mouse);
+    }
+
+    #[test]
+    fn moles_on_hard_take_three_hits_and_the_first_sends_a_saucepan_flying() {
+        let mut game = target_game();
+        game.start_game(Difficulty::Hard);
+        let index = game.moles.iter().position(|m| m.hole_index == 0).unwrap();
+        let up = game.moles[index].stage_ends_at + game.moles[index].timings.rise;
+        game.update_board(up);
+        assert_eq!(last_board(&game).holes[0].mole_look, MoleLook::InSaucepan);
+
+        game.whack(index, up);
+        game.update_board(up);
+        let hole = &last_board(&game).holes[0];
+        assert_eq!(hole.mole_look, MoleLook::Wincing);
+        assert_eq!(hole.flying_saucepan, Some(0));
+        game.whack(index, up);
+        assert_eq!(game.whacks, 0);
+        game.whack(index, up);
+        assert_eq!(game.whacks, 1);
+    }
+
+    #[test]
+    fn a_saucepan_does_not_hang_in_the_air_after_the_last_whack() {
+        let mut game = raised_game();
+        game.whacks = game.config.whacks_to_clear - 1;
+        let now = Instant::now();
+        let mut other = Mole::new(&GameConfig::for_level(Difficulty::Hard, 1));
+        other.hole_index = 1;
+        other.hit(50, now);
+        game.moles.push(other);
+        game.whack(0, now);
+        game.whack(0, now);
+
+        for frame in 0..3 {
+            game.update_board(now + SAUCEPAN_FRAME * frame);
+            let holes = &last_board(&game).holes;
+            assert_eq!(holes[1].flying_saucepan, Some(frame));
+        }
+    }
+
+    #[test]
+    fn the_journal_is_told_when_a_level_is_cleared() {
+        let mut game = raised_game();
+        game.whacks = game.config.whacks_to_clear;
+
+        game.update_board(Instant::now());
+
+        assert_eq!(game.overlay, Some(Overlay::LevelCleared { level: 1 }));
+        assert_eq!(game.event_buffer, [GameEvent::LevelCleared]);
+    }
+
+    #[test]
+    fn only_moving_the_mouse_selects_a_difficulty() {
+        for kind in [
+            MouseEventKind::ScrollUp,
+            MouseEventKind::ScrollDown,
+            MouseEventKind::Down(MouseButton::Right),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            let mut game = choosing_game();
+            mouse(&mut game, kind, 22, 2);
+            assert_eq!(selected(&game), Difficulty::Medium, "{kind:?}");
+        }
+        for kind in [
+            MouseEventKind::Moved,
+            MouseEventKind::Drag(MouseButton::Left),
+            MouseEventKind::Drag(MouseButton::Right),
+        ] {
+            let mut game = choosing_game();
+            mouse(&mut game, kind, 22, 2);
+            assert_eq!(selected(&game), Difficulty::Hard, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn clicks_do_nothing_until_the_new_garden_has_been_drawn() {
+        let mut game = choosing_game();
+        click(&mut game, 2);
+        finish_choosing(&mut game);
+        game.event_buffer.clear();
+
+        // the garden was already in the layout behind the start card
+        click(&mut game, 2);
+        game.update_board(Instant::now() + SWING_FALL);
+        let whacker = last_board(&game).whacker.unwrap();
+        assert_eq!((whacker.lift, whacker.impact), (1.0, None));
+        assert!(game.event_buffer.is_empty());
+
+        let layout = BoardLayout {
+            garden: Rect::new(0, 0, 30, 10),
+            ..BoardLayout::default()
+        };
+        game.layout_rx = watch::channel(layout).1;
+        click(&mut game, 2);
+        assert!(!landing(&mut game).hit);
+    }
+
+    #[test]
+    fn the_mouse_does_nothing_to_a_start_card_that_has_not_been_drawn_again() {
+        let mut game = choosing_game();
+        let layout = BoardLayout {
+            overlay: Some(Overlay::Won { score: 1 }),
+            ..game.layout_rx.borrow().clone()
+        };
+        game.layout_rx = watch::channel(layout).1;
+
+        mouse(&mut game, MouseEventKind::Moved, 22, 2);
+        assert_eq!(selected(&game), Difficulty::Medium);
+        click(&mut game, 22);
+        assert_eq!(selected(&game), Difficulty::Medium);
+    }
+
+    #[tokio::test]
+    async fn a_card_and_the_board_behind_it_are_sent_as_one_message() {
+        let mut game = waiting_game();
+        let (render_tx, mut render_rx) = mpsc::channel(8);
+        game.render_tx = render_tx;
+
+        game.update_game_display().await.unwrap();
+        game.update_game_display().await.unwrap(); // nothing new
+
+        let Ok(RenderMessage::Tick(messages)) = render_rx.try_recv() else {
+            panic!("expected everything from the tick");
+        };
+        assert!(matches!(
+            messages[..],
+            [
+                RenderMessage::Overlay(Some(Overlay::Start { .. })),
+                RenderMessage::Panel(_)
+            ]
+        ));
+        assert!(render_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn the_mouse_does_nothing_to_the_other_cards() {
+        for overlay in [
+            Overlay::LevelCleared { level: 1 },
+            Overlay::Won { score: 1 },
+            Overlay::Lost { level: 1, score: 1 },
+        ] {
+            let mut game = choosing_game();
+            game.show_overlay(overlay);
+            let layout = BoardLayout {
+                overlay: Some(overlay),
+                ..game.layout_rx.borrow().clone()
+            };
+            game.layout_rx = watch::channel(layout).1;
+
+            click(&mut game, 2);
+
+            assert_eq!(game.overlay, Some(overlay));
+            assert!(game.event_buffer.is_empty());
+        }
+    }
+
+    #[test]
+    fn the_spade_is_already_at_the_mouse_when_a_click_starts_the_game() {
+        let mut game = choosing_game();
+        click(&mut game, 2);
+        finish_choosing(&mut game);
+        let garden = Rect::new(1, 1, 20, 10);
+        game.layout_rx = watch::channel(BoardLayout {
+            garden,
+            ..BoardLayout::default()
+        })
+        .1;
+
+        game.update_board(Instant::now());
+
+        let whacker = last_board(&game).whacker.unwrap();
+        assert_eq!(whacker.mouse, Position::new(2, 2));
+    }
+
+    #[test]
+    fn a_card_is_animated_while_it_is_up_and_not_after() {
+        let is_card = |message: &RenderMessage| matches!(message, RenderMessage::Card(_));
+        let mut game = choosing_game();
+
+        game.update_board(Instant::now() + Duration::from_millis(100));
+        assert!(game.panel_update_buffer.iter().any(is_card));
+
+        game.start_game(Difficulty::Easy);
+        game.panel_update_buffer.clear();
+        game.update_board(Instant::now() + Duration::from_millis(200));
+        assert!(!game.panel_update_buffer.iter().any(is_card));
+    }
+
+    #[test]
+    fn the_spade_follows_the_mouse_without_swinging_again_after_the_last_whack() {
+        let mut game = raised_game();
+        game.whacks = game.config.whacks_to_clear - 1;
+        click(&mut game, 2);
+        click(&mut game, 2);
+        let now = game.moles[0].stage_started_at;
+
+        click(&mut game, 10);
+        mouse(&mut game, MouseEventKind::Moved, 12, 4);
+        game.update_board(now + SWING_FALL);
+
+        let spade = last_board(&game).whacker.unwrap();
+        assert_eq!(spade.mouse, Position::new(12, 4));
+        assert_eq!(spade.target, Position::new(2, 2));
+        assert!(spade.impact.unwrap().hit);
+    }
+
+    #[test]
+    fn the_card_waits_for_a_swing_that_outlasts_the_reaction() {
+        use crate::animation::{SWING_LIFT, SWING_REST};
+
+        let mut game = raised_game();
+        game.whacks = game.config.whacks_to_clear - 1;
+        click(&mut game, 2);
+        click(&mut game, 2);
+        let now = game.moles[0].stage_started_at;
+        // Shorten just this reaction so the mole disappears at impact.
+        game.moles[0].stage_ends_at = now + SWING_FALL;
+        let end = now + SWING_FALL + SWING_REST + SWING_LIFT;
+        game.update_board(end - Duration::from_millis(1));
+        assert_eq!(game.moles[0].stage, MoleStage::Down);
+        assert_eq!(game.overlay, None);
+        game.update_board(end);
+        assert_eq!(game.overlay, Some(Overlay::LevelCleared { level: 1 }));
+    }
+
+    #[test]
+    fn the_last_whack_beats_an_escape_and_finishes_animating_before_enter() {
+        let mut game = raised_game();
+        game.escapes = game.config.max_escapes - 1;
+        game.whacks = game.config.whacks_to_clear - 1;
+        game.score = game.whacks * game.config.points_per_whack;
+        click(&mut game, 2);
+        click(&mut game, 2);
+        let now = game.moles[0].stage_started_at;
+        let mut other = Mole::new(&game.config);
+        other.hole_index = 1;
+        other.stage = MoleStage::Sinking;
+        other.stage_ends_at = now;
+        game.moles.push(other);
+        click(&mut game, 10);
+        game.handle_key_event(KeyCode::Enter.into());
+        game.update_board(now + SWING_FALL);
+        assert_eq!(game.overlay, None);
+        assert!(last_board(&game).whacker.unwrap().impact.unwrap().hit);
+        let end = now + WHACKED_FRAME * WHACKED_FRAMES;
+        game.update_board(end - Duration::from_millis(1));
+        assert_eq!(game.overlay, None);
+        assert!(matches!(
+            last_board(&game).holes[0].mole_look,
+            MoleLook::Whacked { .. }
+        ));
+        game.update_board(end);
+        assert_eq!(game.overlay, Some(Overlay::LevelCleared { level: 1 }));
+        assert_eq!((game.score, game.escapes), (1500, 49));
+        click(&mut game, 2);
+        press(&mut game, ' ');
+        assert_eq!(game.overlay, Some(Overlay::LevelCleared { level: 1 }));
+        game.handle_key_event(KeyCode::Enter.into());
+        assert_eq!((game.level, game.score, game.escapes), (2, 1500, 0));
+    }
+
+    #[test]
+    fn both_endings_wait_for_enter_and_remember_the_difficulty() {
+        for won in [false, true] {
+            let mut game = waiting_game();
+            game.start_game(Difficulty::Hard);
+            game.score = 9000;
+            game.start_level(5);
+            let now = Instant::now();
+            let (card, event) = if won {
+                game.whacks = game.config.whacks_to_clear - 1;
+                game.score += game.whacks * game.config.points_per_whack;
+                game.moles[0].stage = MoleStage::Up;
+                game.moles[0].height = 1.0;
+                for _ in 0..3 {
+                    game.whack(0, now);
+                }
+                (Overlay::Won { score: 12500 }, GameEvent::Won)
+            } else {
+                game.escapes = 49;
+                game.moles[0].stage = MoleStage::Sinking;
+                game.moles[0].stage_ends_at = now;
+                (
+                    Overlay::Lost {
+                        level: 5,
+                        score: 9000,
+                    },
+                    GameEvent::Lost,
+                )
+            };
+            game.update_board(now + Duration::from_secs(1));
+            game.update_board(now + Duration::from_secs(60));
+            click(&mut game, 2);
+            press(&mut game, ' ');
+            assert_eq!(game.overlay, Some(card));
+            assert_eq!(game.event_buffer.pop(), Some(event.clone()));
+            assert!(!game.event_buffer.contains(&event));
+            game.handle_key_event(KeyCode::Enter.into());
+            assert_eq!(
+                game.overlay,
+                Some(Overlay::Start {
+                    selected: Difficulty::Hard
+                })
+            );
+            game.handle_key_event(KeyCode::Enter.into());
+            finish_choosing(&mut game);
+            assert_eq!((game.level, game.score, game.escapes), (1, 0, 0));
+        }
+    }
+
+    #[test]
+    fn board_tracks_only_finished_whacks_in_this_level() {
+        let mut game = raised_game();
+        click(&mut game, 2);
+        game.update_board(Instant::now());
+        assert_eq!(last_board(&game).whacks, 0);
+        click(&mut game, 2);
+        assert_eq!(last_board(&game).whacks, 1);
+        game.set_num_moles(game.num_moles + 1);
+        assert_eq!(last_board(&game).whacks, 0);
+        for level in 1..=5 {
+            game.start_level(level);
+            let board = last_board(&game);
+            assert_eq!(
+                (board.level, board.whacks, board.whacks_to_clear),
+                (level, 0, 10 + 5 * level)
+            );
+        }
+    }
+
+    #[test]
+    fn changing_the_number_of_moles_restores_the_score_at_the_start_of_this_level() {
+        let mut game = new_game();
+        game.score = 1500;
+        game.start_level(2);
+        game.score += 200;
+        game.escapes = 3;
+        game.set_num_moles(game.num_moles + 1);
+        assert_eq!((game.level, game.score, game.escapes), (2, 1500, 0));
+    }
+
+    #[test]
+    fn nothing_happens_behind_the_start_card() {
+        let mut game = waiting_game();
+        let overlay = Overlay::Start {
+            selected: Difficulty::Medium,
+        };
+        assert_eq!(game.overlay, Some(overlay));
+        assert!(game.event_buffer.is_empty(), "no level has started");
+        game.panel_update_buffer.clear();
+
+        press(&mut game, ' ');
+        click(&mut game, 2);
+        game.update_board(Instant::now() + Duration::from_secs(60));
+
+        // only the card itself moves
+        let is_card = |message: &RenderMessage| matches!(message, RenderMessage::Card(_));
+        assert!(game.panel_update_buffer.iter().all(is_card));
+        assert!(game.event_buffer.is_empty());
+        assert_eq!(game.moles.len(), 6);
+    }
+
+    #[test]
+    fn enter_starts_the_selected_difficulty_with_fresh_moles() {
+        let mut game = waiting_game();
+        game.overlay = Some(Overlay::Start {
+            selected: Difficulty::Hard,
+        });
+        game.panel_update_buffer.clear();
+
+        game.handle_key_event(KeyCode::Enter.into());
+        game.panel_update_buffer.clear();
+        finish_choosing(&mut game);
+
+        assert_eq!((game.difficulty, game.level), (Difficulty::Hard, 1));
+        assert_eq!(game.overlay, None);
+        assert!(matches!(
+            game.panel_update_buffer[0],
+            RenderMessage::Overlay(None)
+        ));
+        assert_eq!(game.event_buffer, [GameEvent::LevelStarted { level: 1 }]);
+        assert!(game.moles.iter().all(|mole| mole.height == 0.0));
+    }
+
+    #[test]
+    fn a_new_level_keeps_the_score_but_not_the_escapes() {
+        let mut game = new_game();
+        game.score = 300;
+        game.escapes = 2;
+
+        game.start_level(2);
+
+        let board = last_board(&game);
+        assert_eq!((board.score, board.escapes), (300, 0));
     }
 
     #[test]
@@ -615,14 +1330,14 @@ mod tests {
     }
 
     #[test]
-    fn brackets_restart_cleanly_in_the_middle_of_a_swing_and_a_reaction() {
-        for key in ['[', ']'] {
+    fn changing_the_number_of_moles_is_clean_in_the_middle_of_a_swing_and_a_reaction() {
+        for num_moles in [7, 9] {
             let mut game = raised_game();
             click(&mut game, 2);
             click(&mut game, 2);
             game.update_board(Instant::now() + SWING_FALL);
 
-            press(&mut game, key);
+            game.set_num_moles(num_moles);
             game.update_board(Instant::now());
 
             let board = last_board(&game);
@@ -640,8 +1355,8 @@ mod tests {
     #[test]
     fn a_rebuilt_board_or_whacked_mole_never_shows_the_last_swing() {
         let actions: [fn(&mut Game); 3] = [
-            |game| press(game, '['),
-            |game| press(game, ']'),
+            |game| game.set_num_moles(7),
+            |game| game.set_num_moles(9),
             |game| click(game, 2),
         ];
         for action in actions {
@@ -764,7 +1479,11 @@ mod tests {
         assert_eq!(last_board(&game).max_escapes, 1);
         assert_eq!(
             game.event_buffer,
-            vec![GameEvent::MoleEscaped { name: "Pip".into() }; 2]
+            [
+                GameEvent::MoleEscaped { name: "Pip".into() },
+                GameEvent::MoleEscaped { name: "Pip".into() },
+                GameEvent::Lost,
+            ]
         );
         assert_eq!(game.moles[0].name, "Pip");
         assert_eq!(
@@ -833,69 +1552,65 @@ mod tests {
     }
 
     #[test]
-    fn left_bracket_removes_a_mole_and_a_hole() {
-        let mut game = new_game();
+    fn brackets_no_longer_change_the_number_of_moles() {
+        for key in ['[', ']'] {
+            let mut game = new_game();
+            game.panel_update_buffer.clear();
 
-        press(&mut game, '[');
+            press(&mut game, key);
 
-        assert_eq!(game.moles.len(), 7);
-        assert_eq!(game.holes.len(), 7);
-        assert_each_mole_has_its_own_hole(&game);
-    }
-
-    #[test]
-    fn left_bracket_names_each_mole_once() {
-        let mut game = new_game();
-        let names_before = game.mole_names.len();
-
-        press(&mut game, '[');
-
-        assert_eq!(names_before - game.mole_names.len(), game.moles.len());
-    }
-
-    #[test]
-    fn right_bracket_adds_a_mole_and_a_hole() {
-        let mut game = new_game();
-
-        press(&mut game, ']');
-
-        assert_eq!(game.moles.len(), 9);
-        assert_eq!(game.holes.len(), 9);
-        assert_each_mole_has_its_own_hole(&game);
-    }
-
-    #[test]
-    fn right_bracket_stops_at_the_most_holes_that_fit() {
-        let mut game = new_game();
-
-        for _ in 0..200 {
-            press(&mut game, ']');
+            assert_eq!((game.moles.len(), game.holes.len()), (8, 8));
+            assert!(game.panel_update_buffer.is_empty());
         }
-
-        assert_eq!(game.moles.len(), 25);
-        assert_eq!(game.holes.len(), 25);
     }
 
     #[test]
-    fn right_bracket_at_maximum_leaves_moles_alone() {
+    fn changing_the_number_of_moles_gives_each_a_hole_and_a_new_name() {
+        for num_moles in [7, 9] {
+            let mut game = new_game();
+            let names_before = game.mole_names.len();
+
+            game.set_num_moles(num_moles);
+
+            assert_eq!(game.moles.len() as u64, num_moles);
+            assert_eq!(game.holes.len() as u64, num_moles);
+            assert_eq!(names_before - game.mole_names.len(), game.moles.len());
+            assert_each_mole_has_its_own_hole(&game);
+        }
+    }
+
+    #[test]
+    fn the_number_of_moles_stays_within_what_fits() {
+        for (num_moles, expected) in [(0, 5), (200, 25)] {
+            let mut game = new_game();
+
+            game.set_num_moles(num_moles);
+
+            assert_eq!((game.moles.len(), game.holes.len()), (expected, expected));
+        }
+    }
+
+    #[test]
+    fn asking_for_the_same_number_of_moles_leaves_them_alone() {
         let mut game = new_game();
-        game.num_moles = MAX_MOLES;
         let names_before = game.mole_names.len();
 
-        press(&mut game, ']');
+        game.set_num_moles(game.num_moles);
 
         assert_eq!(game.mole_names.len(), names_before);
     }
 
     // the most recent board queued for the Garden panel
     fn last_board(game: &Game) -> &BoardSnapshot {
-        match game.panel_update_buffer.last() {
-            Some(RenderMessage::Panel(PanelUpdate {
+        let board = |message| match message {
+            &RenderMessage::Panel(PanelUpdate {
                 target: PanelKind::Game,
-                op: PanelOps::Game(GamePanelOp::Replace(board)),
-            })) => board,
-            other => panic!("expected a board update, got {other:?}"),
-        }
+                op: PanelOps::Game(GamePanelOp::Replace(ref board)),
+            }) => Some(board),
+            _ => None,
+        };
+        let mut newest_first = game.panel_update_buffer.iter().rev();
+        newest_first.find_map(board).expect("a board update")
     }
 
     #[test]
@@ -909,16 +1624,44 @@ mod tests {
             positions,
             [
                 (0, 0),
-                (1, 0),
                 (2, 0),
-                (0, 1),
+                (4, 0),
                 (1, 1),
+                (3, 1),
                 (0, 2),
-                (1, 2),
-                (2, 2)
+                (2, 2),
+                (4, 2)
             ]
         );
         assert!(board.holes.iter().all(|h| h.mole_height == 0.0));
+    }
+
+    #[test]
+    fn every_garden_has_the_right_number_of_holes_in_centered_rows() {
+        for num_holes in MIN_HOLES..=MAX_HOLES {
+            let holes = init_holes(num_holes);
+            assert_eq!(holes.len() as u64, num_holes);
+
+            let last_column = holes.iter().map(|h| h.pos_x).max().unwrap();
+            let spots: HashSet<_> = holes.iter().map(|h| (h.pos_x, h.pos_y)).collect();
+            assert_eq!(spots.len(), holes.len(), "{num_holes} holes overlap");
+            for (x, y) in &spots {
+                let mirrored = (last_column - x, *y);
+                assert!(spots.contains(&mirrored), "{num_holes} holes are lopsided");
+            }
+        }
+    }
+
+    #[test]
+    fn gardens_look_the_same_from_top_and_bottom_except_the_smallest() {
+        for num_holes in MIN_HOLES + 1..=MAX_HOLES {
+            let holes = init_holes(num_holes);
+            let last_row = holes.last().unwrap().pos_y;
+            let spots: HashSet<_> = holes.iter().map(|h| (h.pos_x, h.pos_y)).collect();
+            let flipped = spots.iter().map(|&(x, y)| (x, last_row - y)).collect();
+
+            assert_eq!(spots, flipped, "{num_holes} holes");
+        }
     }
 
     #[test]
@@ -993,7 +1736,7 @@ mod tests {
         });
         game.layout_rx = layout_rx;
 
-        press(&mut game, '[');
+        game.set_num_moles(7);
 
         assert_eq!(game.mole_at((72, 1).into()), None);
     }
@@ -1016,31 +1759,8 @@ mod tests {
     }
 
     #[test]
-    fn brackets_reset_both_counters() {
-        for key in ['[', ']'] {
-            let mut game = new_game();
-            game.score = 300;
-            game.escapes = 2;
-            press(&mut game, key);
-            let board = last_board(&game);
-            assert_eq!((board.score, board.escapes), (0, 0));
-        }
-    }
-
-    #[test]
-    fn brackets_queue_the_resized_board() {
-        for (key, num_holes) in [('[', 7), (']', 9)] {
-            let mut game = new_game();
-
-            press(&mut game, key);
-
-            assert_eq!(last_board(&game).holes.len(), num_holes);
-        }
-    }
-
-    #[test]
-    fn brackets_reset_the_board_at_any_stage() {
-        for (key, num_holes) in [('[', 7), (']', 9)] {
+    fn changing_the_number_of_moles_resets_the_board_at_any_stage() {
+        for num_moles in [7, 9] {
             for stages_passed in 1..=4 {
                 let mut game = new_game();
                 for mole in &mut game.moles {
@@ -1051,10 +1771,10 @@ mod tests {
                     mole.update(mole.stage_started_at + halfway);
                 }
 
-                press(&mut game, key);
+                game.set_num_moles(num_moles);
 
                 let holes = &last_board(&game).holes;
-                assert_eq!(holes.len(), num_holes);
+                assert_eq!(holes.len() as u64, num_moles);
                 assert!(holes.iter().all(|h| h.mole_height == 0.0));
                 assert_each_mole_has_its_own_hole(&game);
             }

@@ -113,8 +113,20 @@ pub fn draw(buf: &mut Buffer, garden: Rect, whacker: &WhackerSnapshot, hole_widt
     draw_spade(buf, garden, &Spade::new(whacker, scale));
 }
 
+// draw the spade on its own, stuck in the ground or being waved about; the hand is in pixels, and the
+// angle in degrees up from lying flat to the left of it
+pub fn draw_posed(buf: &mut Buffer, garden: Rect, hand: (f32, f32), scale: f32, angle: f32) {
+    let spade = Spade {
+        hand,
+        scale,
+        angle: angle.to_radians(),
+        trail: None,
+    };
+    draw_spade(buf, garden, &spade);
+}
+
 // mark the exact spot a click would land on, without hiding what's there
-fn draw_aim(buf: &mut Buffer, garden: Rect, mouse: Position) {
+pub fn draw_aim(buf: &mut Buffer, garden: Rect, mouse: Position) {
     if garden.contains(mouse) {
         let cell = &mut buf[mouse];
         cell.set_bg(AIM).set_fg(AIM_CROSS);
@@ -127,10 +139,15 @@ fn draw_aim(buf: &mut Buffer, garden: Rect, mouse: Position) {
 fn draw_spade(buf: &mut Buffer, garden: Rect, spade: &Spade) {
     for position in spade.reach(garden).positions() {
         let (x, y) = (f32::from(position.x) + 0.5, 2.0 * f32::from(position.y));
+        // the aiming mark doesn't show through, but a lawn or the night does
+        let behind = match buf[position].bg {
+            AIM => Color::Reset,
+            color => color,
+        };
         let (symbol, fg, bg) = match (spade.color_at(x, y + 0.5), spade.color_at(x, y + 1.5)) {
             (Some(top), Some(bottom)) => ('▀', top, bottom),
-            (Some(top), None) => ('▀', top, Color::Reset),
-            (None, Some(bottom)) => ('▄', bottom, Color::Reset),
+            (Some(top), None) => ('▀', top, behind),
+            (None, Some(bottom)) => ('▄', bottom, behind),
             (None, None) => continue,
         };
         buf[position].set_char(symbol).set_fg(fg).set_bg(bg);

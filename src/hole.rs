@@ -3,7 +3,7 @@
 
 #[derive(Debug)]
 pub struct Hole {
-    pub pos_x: u16,
+    pub pos_x: u16, // in half holes, so that rows of different lengths can be centered
     pub pos_y: u16,
     pub occupied: bool,
 }

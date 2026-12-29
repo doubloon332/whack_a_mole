@@ -2,9 +2,10 @@
 
 use crate::game_display::GameDisplay;
 use crate::message_format::{
-    BoardLayout, BoardSnapshot, GamePanelOp, PanelContent, PanelKind, PanelOps, RenderMessage,
-    TextEntry, TextPanelOp, TextStyle,
+    BoardLayout, BoardSnapshot, CardSnapshot, GamePanelOp, Overlay, PanelContent, PanelKind,
+    PanelOps, RenderMessage, TextEntry, TextPanelOp, TextStyle, is_same_card,
 };
+use crate::overlay_display;
 
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::execute;
@@ -32,8 +33,11 @@ const RENDER_TICK_DURATION_IN_MILLIS: u64 = 17;
 const TOP_PANEL_PERC: u16 = 70;
 const TOP_LEFT_PANEL_PERC: u16 = 60;
 
-// keyboard controls shown on the bottom line; keep in sync with Game::handle_key_event()
-const CONTROLS_BANNER: &str = "Q = Quit | [ = Fewer moles and holes | ] = More moles and holes";
+// controls shown on the bottom line; keep in sync with Game::handle_key_event()
+const PLAYING_CONTROLS: &str = "Q = Quit";
+const START_CONTROLS: &str = "Arrows or 1-3 = Choose | Enter or click = Start | Q = Quit";
+const CLEARED_CONTROLS: &str = "Enter = Next level | Q = Quit";
+const GAME_OVER_CONTROLS: &str = "Enter = Back to the start | Q = Quit";
 
 // how much a text panel remembers, more than the tallest terminal could show
 const MAX_TEXT_ENTRIES: usize = 500;
@@ -58,6 +62,10 @@ struct Screen {
     top_left_panel_percent: u16,
     top_right_panel_percent: u16,
     panels: Vec<Panel>,
+    overlay: Option<Overlay>,
+    card: CardSnapshot, // how the overlay looks, if there is one
+    has_game: bool,     // whether the Game has said what's on yet
+    has_changed: bool,  // since it was last drawn
 }
 
 impl Default for Screen {
@@ -87,6 +95,10 @@ impl Default for Screen {
                     border_color: Color::Cyan,
                 },
             ],
+            overlay: None,
+            card: CardSnapshot::default(),
+            has_game: false,
+            has_changed: false,
         }
     }
 }
@@ -99,6 +111,65 @@ impl Screen {
     // accessor for getting a certain panel for editing
     fn panel_mut(&mut self, kind: PanelKind) -> Option<&mut Panel> {
         self.panels.iter_mut().find(|p| p.panel_kind == kind)
+    }
+
+    fn set_overlay(&mut self, overlay: Option<Overlay>) {
+        // the last card's animation is over, but choosing a difficulty doesn't restart the start card's
+        if !is_same_card(overlay, self.overlay) {
+            self.card = CardSnapshot::default();
+        }
+        self.overlay = overlay;
+    }
+
+    // apply the contents of a message (but don't draw)
+    fn apply(&mut self, msg: RenderMessage) {
+        self.has_changed = true;
+        match msg {
+            RenderMessage::Tick(messages) => {
+                self.has_game = true;
+                for message in messages {
+                    self.apply(message);
+                }
+            }
+            RenderMessage::Resize => {} // drawing always uses the current size
+            RenderMessage::Overlay(overlay) => self.set_overlay(overlay),
+            RenderMessage::Card(card) => self.card = card,
+            RenderMessage::Panel(update) => {
+                if let Some(panel) = self.panel_mut(update.target) {
+                    match update.op {
+                        // PanelOps::Game(game_op) => self.update_board(game_op),
+                        PanelOps::Game(game_op) => {
+                            if let PanelContent::Board(board) = &mut panel.content {
+                                match game_op {
+                                    GamePanelOp::Replace(snap) => *board = snap,
+                                    GamePanelOp::Clear => board.holes.clear(),
+                                }
+                            }
+                        }
+                        PanelOps::Text(text_op) => {
+                            if let PanelContent::Text(entries) = &mut panel.content {
+                                update_text(entries, text_op);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // before the Game's first tick there's only an empty garden, which nobody should see
+    fn needs_draw(&self) -> bool {
+        self.has_game && self.has_changed
+    }
+
+    // the controls that work right now
+    fn controls(&self) -> &'static str {
+        match self.overlay {
+            None => PLAYING_CONTROLS,
+            Some(Overlay::Start { .. }) => START_CONTROLS,
+            Some(Overlay::LevelCleared { .. }) => CLEARED_CONTROLS,
+            Some(Overlay::Won { .. } | Overlay::Lost { .. }) => GAME_OVER_CONTROLS,
+        }
     }
 }
 
@@ -144,7 +215,6 @@ impl Renderer {
     }
 
     pub async fn run(mut self) -> std::io::Result<()> {
-        self.draw()?;
         self.recv_panel_updates().await?;
         Ok(())
     }
@@ -154,7 +224,6 @@ impl Renderer {
         let mut interval = time::interval(Duration::from_millis(self.tick_duration));
         // ticks are skipped while there's nothing to draw, so don't try to catch up on them
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let mut needs_draw = false;
 
         tracing::info!(
             "Entered Renderer::recv_panel_updates() with tick interval {}ms",
@@ -164,49 +233,16 @@ impl Renderer {
         // wait on messages or shutdown signal, drawing at most once per tick & only after a message
         loop {
             tokio::select! {
-                _ = interval.tick(), if needs_draw => {
+                _ = interval.tick(), if self.screen.needs_draw() => {
                     self.draw()?;
-                    needs_draw = false;
+                    self.screen.has_changed = false;
                 }
                 _ = self.shutdown_rx.changed() => break,
-                Some(msg) = self.render_rx.recv() => {
-                    self.apply(msg);
-                    needs_draw = true;
-                }
-                Some(msg) = self.trace_rx.recv() => {
-                    self.apply(msg);
-                    needs_draw = true;
-                }
+                Some(msg) = self.render_rx.recv() => self.screen.apply(msg),
+                Some(msg) = self.trace_rx.recv() => self.screen.apply(msg),
             }
         }
         Ok(())
-    }
-
-    // apply the contents of a message to the screen (but don't draw)
-    fn apply(&mut self, msg: RenderMessage) {
-        match msg {
-            RenderMessage::Resize => {} // drawing always uses the current size
-            RenderMessage::Panel(update) => {
-                if let Some(panel) = self.screen.panel_mut(update.target) {
-                    match update.op {
-                        // PanelOps::Game(game_op) => self.update_board(game_op),
-                        PanelOps::Game(game_op) => {
-                            if let PanelContent::Board(board) = &mut panel.content {
-                                match game_op {
-                                    GamePanelOp::Replace(snap) => *board = snap,
-                                    GamePanelOp::Clear => board.holes.clear(),
-                                }
-                            }
-                        }
-                        PanelOps::Text(text_op) => {
-                            if let PanelContent::Text(entries) = &mut panel.content {
-                                update_text(entries, text_op);
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 
     // draw the current screen as supplied by render(), telling Game if any holes moved
@@ -237,7 +273,7 @@ fn render(frame: &mut Frame, screen: &Screen) -> BoardLayout {
     // reserve the bottom line for the controls banner
     let [panels_area, banner_area] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
-    frame.render_widget(Paragraph::new(CONTROLS_BANNER).centered(), banner_area);
+    frame.render_widget(Paragraph::new(screen.controls()).centered(), banner_area);
 
     // slice remaining screen
     let screen_layout = Layout::default()
@@ -279,17 +315,7 @@ fn render(frame: &mut Frame, screen: &Screen) -> BoardLayout {
             }
             PanelContent::Board(snapshot) => {
                 // draw borders & title
-                let mut title = format!(
-                    "{} | Score {} | Escaped {}/{}",
-                    panel.title, snapshot.score, snapshot.escapes, snapshot.max_escapes
-                );
-                // shorten it on narrow terminals so the numbers aren't cut off
-                if title.len() + 2 > usize::from(area.width) {
-                    title = format!(
-                        "{} S {} E {}/{}",
-                        panel.title, snapshot.score, snapshot.escapes, snapshot.max_escapes
-                    );
-                }
+                let title = garden_title(&panel.title, snapshot, area.width);
                 let border = Block::new()
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(panel.border_color))
@@ -304,7 +330,43 @@ fn render(frame: &mut Frame, screen: &Screen) -> BoardLayout {
             }
         }
     }
+    board_layout.overlay = screen.overlay;
+    if let Some(overlay) = &screen.overlay {
+        board_layout.choices = overlay_display::draw(
+            frame.buffer_mut(),
+            panels_area,
+            board_layout.garden,
+            overlay,
+            &screen.card,
+        );
+    }
     board_layout
+}
+
+// how the level is going, spelled out as far as fits between the corners of a panel
+fn garden_title(name: &str, snapshot: &BoardSnapshot, panel_width: u16) -> String {
+    let BoardSnapshot {
+        level,
+        whacks,
+        whacks_to_clear,
+        score,
+        escapes,
+        max_escapes,
+        ..
+    } = snapshot;
+    let full = format!(
+        "{name} | Level {level} | Whacked {whacks}/{whacks_to_clear} | Score {score} | \
+        Escaped {escapes}/{max_escapes}"
+    );
+    let short = format!(
+        "Level {level}: {whacks}/{whacks_to_clear} | Score {score} | Escaped {escapes}/{max_escapes}"
+    );
+    let shortest =
+        format!("L{level} {whacks}/{whacks_to_clear} S {score} E {escapes}/{max_escapes}");
+    [full, short]
+        .into_iter()
+        .find(|title| title.len() + 2 <= usize::from(panel_width))
+        .unwrap_or(shortest)
 }
 
 // apply an operation to a text panel's contents
@@ -315,6 +377,10 @@ fn update_text(entries: &mut VecDeque<TextEntry>, op: TextPanelOp) {
             if entries.len() > MAX_TEXT_ENTRIES {
                 entries.pop_front();
             }
+        }
+        TextPanelOp::ReplaceLast(entry) => {
+            entries.pop_back();
+            entries.push_back(entry);
         }
         TextPanelOp::Replace(entry) => *entries = VecDeque::from([entry]),
         TextPanelOp::Clear => entries.clear(),
@@ -389,7 +455,8 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::message_format::HoleSnapshot;
+    use crate::config::Difficulty;
+    use crate::message_format::{HoleSnapshot, PanelUpdate};
     use ratatui::{Terminal, backend::TestBackend, layout::Rect, style::Modifier};
     use std::collections::HashSet;
 
@@ -411,32 +478,178 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn garden_title_fits_the_smallest_supported_screen() {
+    // the top line of the Garden, with its corners
+    fn garden_title_at(width: u16, snapshot: BoardSnapshot) -> String {
         let mut screen = Screen::new();
-        screen.panel_mut(PanelKind::Game).unwrap().content = PanelContent::Board(BoardSnapshot {
-            score: 300,
-            escapes: 2,
-            max_escapes: 17,
+        screen.panel_mut(PanelKind::Game).unwrap().content = PanelContent::Board(snapshot);
+        let line = &draw_lines_at(&screen, width, 24)[0];
+        line.chars().take_while(|c| *c != '╮').collect()
+    }
+
+    fn late_in_a_level() -> BoardSnapshot {
+        BoardSnapshot {
+            level: 3,
+            whacks: 12,
+            whacks_to_clear: 20,
+            score: 12300,
+            escapes: 12,
+            max_escapes: 50,
             ..BoardSnapshot::default()
-        });
-        let title: String = draw_lines(&screen)[0].chars().take(48).collect();
-        assert!(title.contains("Garden | Score 300 | Escaped 2/17"));
+        }
     }
 
     #[test]
-    fn large_counters_still_fit_between_the_garden_corners() {
+    fn garden_title_fits_the_smallest_supported_screen() {
+        assert!(
+            garden_title_at(80, late_in_a_level())
+                .contains("Level 3: 12/20 | Score 12300 | Escaped 12/50")
+        );
+    }
+
+    #[test]
+    fn garden_title_spells_everything_out_when_there_is_room() {
+        assert!(
+            garden_title_at(120, late_in_a_level())
+                .contains("Garden | Level 3 | Whacked 12/20 | Score 12300 | Escaped 12/50")
+        );
+    }
+
+    #[test]
+    fn huge_counters_still_fit_between_the_garden_corners() {
+        let title = garden_title_at(
+            80,
+            BoardSnapshot {
+                score: u32::MAX,
+                escapes: 9999,
+                max_escapes: 9999,
+                ..late_in_a_level()
+            },
+        );
+        assert!(title.contains("L3 12/20 S 4294967295 E 9999/9999"));
+    }
+
+    #[test]
+    fn the_controls_suit_what_is_on_screen() {
+        for (overlay, expected) in [
+            (None, PLAYING_CONTROLS),
+            (
+                Some(Overlay::Start {
+                    selected: Difficulty::Easy,
+                }),
+                START_CONTROLS,
+            ),
+            (Some(Overlay::LevelCleared { level: 1 }), CLEARED_CONTROLS),
+            (Some(Overlay::Won { score: 1 }), GAME_OVER_CONTROLS),
+            (
+                Some(Overlay::Lost { level: 1, score: 1 }),
+                GAME_OVER_CONTROLS,
+            ),
+        ] {
+            let mut screen = Screen::new();
+            screen.set_overlay(overlay);
+
+            let controls = &draw_lines(&screen)[23];
+            assert!(controls.contains(expected), "{overlay:?}");
+            // the number of moles is up to the difficulty
+            assert!(!controls.contains(['[', ']']), "{controls}");
+        }
+    }
+
+    #[test]
+    fn the_start_controls_fit_a_narrow_terminal() {
+        assert!(START_CONTROLS.len() <= 60);
+    }
+
+    #[test]
+    fn nothing_is_drawn_until_the_game_says_what_is_on() {
         let mut screen = Screen::new();
-        screen.panel_mut(PanelKind::Game).unwrap().content = PanelContent::Board(BoardSnapshot {
-            score: u32::MAX,
-            escapes: u32::MAX,
-            max_escapes: u32::MAX,
-            ..BoardSnapshot::default()
-        });
-        let title: String = draw_lines(&screen)[0].chars().take(48).collect();
-        assert!(title.contains("Garden"));
-        assert_eq!(title.matches(&u32::MAX.to_string()).count(), 3);
-        assert!(title.ends_with('╮'));
+        assert!(!screen.needs_draw());
+        // tracing starts before the game does
+        screen.apply(RenderMessage::Panel(PanelUpdate {
+            target: PanelKind::Debug,
+            op: PanelOps::Text(TextPanelOp::Append(TextEntry::plain("Started"))),
+        }));
+        assert!(!screen.needs_draw());
+
+        screen.apply(RenderMessage::Tick(vec![
+            RenderMessage::Overlay(Some(Overlay::Start {
+                selected: Difficulty::Medium,
+            })),
+            RenderMessage::Panel(PanelUpdate {
+                target: PanelKind::Game,
+                op: PanelOps::Game(GamePanelOp::Replace(late_in_a_level())),
+            }),
+        ]));
+
+        assert!(screen.needs_draw());
+        assert!(draw_lines(&screen)[23].contains(START_CONTROLS));
+    }
+
+    #[test]
+    fn the_layout_says_which_card_was_up() {
+        for overlay in [
+            None,
+            Some(Overlay::Start {
+                selected: Difficulty::Hard,
+            }),
+            Some(Overlay::Won { score: 1 }),
+        ] {
+            let mut screen = Screen::new();
+            screen.set_overlay(overlay);
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            let mut layout = BoardLayout::default();
+            terminal
+                .draw(|frame| layout = render(frame, &screen))
+                .unwrap();
+
+            assert_eq!(layout.overlay, overlay);
+        }
+    }
+
+    #[test]
+    fn a_new_card_starts_from_the_beginning_but_a_new_choice_does_not() {
+        let start = |selected| Some(Overlay::Start { selected });
+        let arrived = CardSnapshot {
+            age: Duration::from_secs(1),
+            ..CardSnapshot::default()
+        };
+        let mut screen = Screen::new();
+        screen.set_overlay(start(Difficulty::Easy));
+        screen.card = arrived;
+
+        screen.set_overlay(start(Difficulty::Hard));
+        assert_eq!(screen.card, arrived);
+
+        for overlay in [
+            Some(Overlay::Won { score: 1 }),
+            None,
+            start(Difficulty::Hard),
+        ] {
+            screen.card = arrived;
+            screen.set_overlay(overlay);
+            assert_eq!(screen.card, CardSnapshot::default(), "{overlay:?}");
+        }
+    }
+
+    #[test]
+    fn the_journal_stays_readable_behind_a_card() {
+        for overlay in [
+            Overlay::LevelCleared { level: 1 },
+            Overlay::Won { score: 1 },
+            Overlay::Lost { level: 1, score: 1 },
+        ] {
+            let mut screen = screen_with(PanelKind::Status, [TextEntry::thought("Oh dear")]);
+            let before = draw_lines(&screen);
+            screen.set_overlay(Some(overlay));
+
+            let after = draw_lines(&screen);
+
+            assert_ne!(before, after);
+            for (before, after) in before.iter().zip(&after).take(23) {
+                let right_of_garden = |line: &str| line.chars().skip(47).collect::<String>();
+                assert_eq!(right_of_garden(before), right_of_garden(after));
+            }
+        }
     }
 
     #[test]
@@ -451,10 +664,10 @@ mod tests {
 
         let screen = terminal.backend().to_string();
         let lines: Vec<&str> = screen.lines().collect();
-        let (left, right) = lines[20].split_once(CONTROLS_BANNER).unwrap();
+        let (left, right) = lines[20].split_once(PLAYING_CONTROLS).unwrap();
         assert!(left.len().abs_diff(right.len()) <= 1, "banner is centered");
         // the other 20 lines keep the 70/30 split
-        assert!(lines[0].contains("Garden") && lines[0].contains("Journal"));
+        assert!(lines[0].contains("Level") && lines[0].contains("Journal"));
         assert!(lines[14].contains("Debug"));
         assert!(lines[19].contains('╰'));
     }
@@ -653,5 +866,15 @@ mod tests {
 
         assert_eq!(entries.len(), MAX_TEXT_ENTRIES);
         assert_eq!(entries[0].text, "10");
+    }
+
+    #[test]
+    fn only_the_newest_entry_is_rewritten() {
+        let mut entries = VecDeque::from(["Level 1", "Pip hit"].map(TextEntry::plain));
+
+        let entry = TextEntry::plain("Pip hit again");
+        update_text(&mut entries, TextPanelOp::ReplaceLast(entry));
+
+        assert_eq!(entries, ["Level 1", "Pip hit again"].map(TextEntry::plain));
     }
 }

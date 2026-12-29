@@ -1,6 +1,8 @@
 // Mole - defines the moles that get hit with Whacker
 
-use crate::animation::{STUNNED_PART, WHACKED_FRAME, WHACKED_FRAMES, WINCE, frame_at};
+use crate::animation::{
+    SAUCEPAN_FRAME, SAUCEPAN_FRAMES, STUNNED_PART, WHACKED_FRAME, WHACKED_FRAMES, WINCE, frame_at,
+};
 use crate::config::{GameConfig, MoleTimings};
 use crate::message_format::MoleLook;
 
@@ -33,6 +35,10 @@ pub struct Mole {
     pub stage_ends_at: Instant,
     pub height: f32, // how far out of the hole the mole is, 0.0 (hidden) to 1.0 (fully up)
     pub last_hit_at: Option<Instant>,
+    pub is_injured: bool,
+    pub has_saucepan: bool, // on its head
+    pub saucepan_lost_at: Option<Instant>,
+    pub flying_saucepan: Option<u32>, // the frame of its flight, once it's been knocked off
     pub look: MoleLook,
     pub pos_x: u32,
     pub pos_y: u32,
@@ -40,7 +46,7 @@ pub struct Mole {
 
 // what happened to a mole during an update
 pub struct MoleUpdate {
-    pub looks_changed: bool, // its height or its reaction to a hit
+    pub looks_changed: bool, // its height, its reaction to a hit or its flying saucepan
     pub escapes: u32,
 }
 
@@ -61,9 +67,25 @@ impl Mole {
             timings,
             height: 0.0,
             last_hit_at: None,
+            is_injured: false,
+            has_saucepan: config.has_saucepans,
+            saucepan_lost_at: None,
+            flying_saucepan: None,
             look: MoleLook::Unhurt,
             pos_x: MOLE_DEFAULT_STARTING_POS_X,
             pos_y: MOLE_DEFAULT_STARTING_POS_Y,
+        }
+    }
+
+    // take some damage; a saucepan comes off at the first hit, and saves the mole from a black eye
+    pub fn hit(&mut self, damage: u32, now: Instant) {
+        self.hp = self.hp.saturating_sub(damage);
+        self.last_hit_at = Some(now);
+        if self.has_saucepan {
+            self.has_saucepan = false;
+            self.saucepan_lost_at = Some(now);
+        } else {
+            self.is_injured = true;
         }
     }
 
@@ -77,6 +99,9 @@ impl Mole {
             stage_ends_at: now + WHACKED_FRAME * WHACKED_FRAMES,
             height: 1.0,
             look: MoleLook::Whacked { frame: 0 },
+            // the old one's may still be in the air
+            saucepan_lost_at: self.saucepan_lost_at,
+            flying_saucepan: self.flying_saucepan,
             ..Self::new_at(config, now)
         };
     }
@@ -94,10 +119,23 @@ impl Mole {
         let (old_height, old_look) = (self.height, self.look);
         self.height = self.height_at(now);
         self.look = self.look_at(now);
+        let saucepan_moved = self.update_saucepan(now);
         MoleUpdate {
-            looks_changed: self.height != old_height || self.height > 0.0 && self.look != old_look,
+            looks_changed: saucepan_moved
+                || self.height != old_height
+                || self.height > 0.0 && self.look != old_look,
             escapes,
         }
+    }
+
+    // move a flying saucepan on, even if the mole itself is standing still, returning whether it moved
+    pub fn update_saucepan(&mut self, now: Instant) -> bool {
+        let old_frame = self.flying_saucepan;
+        self.flying_saucepan = self
+            .saucepan_lost_at
+            .map(|lost_at| frame_at(now.saturating_duration_since(lost_at), SAUCEPAN_FRAME))
+            .filter(|&frame| frame < SAUCEPAN_FRAMES);
+        self.flying_saucepan != old_frame
     }
 
     // the next stage starts when the last one was due to end, so late updates don't cause drift
@@ -133,8 +171,9 @@ impl Mole {
                 frame: frame_at(now - self.stage_started_at, WHACKED_FRAME),
             },
             Some(hit_at) if now < hit_at + WINCE => MoleLook::Wincing,
-            Some(_) => MoleLook::Injured,
-            None => MoleLook::Unhurt,
+            _ if self.is_injured => MoleLook::Injured,
+            _ if self.has_saucepan => MoleLook::InSaucepan,
+            _ => MoleLook::Unhurt,
         }
     }
 }
@@ -142,6 +181,7 @@ impl Mole {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Difficulty;
     use std::collections::HashSet;
     use std::time::Duration;
 
@@ -273,7 +313,7 @@ mod tests {
             let mut mole = mole_after(before);
             let mut unhurt = mole.clone();
             let hit_at = mole.stage_started_at + Duration::from_millis(10);
-            mole.last_hit_at = Some(hit_at);
+            mole.hit(50, hit_at);
 
             for (elapsed, look, changed) in [
                 (Duration::ZERO, MoleLook::Wincing, true),
@@ -290,6 +330,68 @@ mod tests {
                 assert_eq!(mole.stage_ends_at, unhurt.stage_ends_at);
             }
         }
+    }
+
+    // a mole in a saucepan that has just come all the way up
+    fn mole_in_saucepan() -> (Mole, Instant) {
+        let mut mole = Mole {
+            stage: MoleStage::Rising,
+            ..Mole::new(&GameConfig::for_level(Difficulty::Hard, 1))
+        };
+        let now = mole.stage_ends_at;
+        mole.update(now);
+        (mole, now)
+    }
+
+    #[test]
+    fn the_first_hit_knocks_off_a_saucepan_and_leaves_an_ordinary_mole() {
+        let (mut mole, now) = mole_in_saucepan();
+        assert_eq!(mole.look, MoleLook::InSaucepan);
+        assert_eq!(mole.flying_saucepan, None);
+
+        mole.hit(50, now);
+        assert!(mole.update(now).looks_changed);
+        assert_eq!((mole.hp, mole.look), (100, MoleLook::Wincing));
+        assert_eq!(mole.flying_saucepan, Some(0));
+        mole.update(now + SAUCEPAN_FRAME * SAUCEPAN_FRAMES);
+        assert_eq!(mole.look, MoleLook::Unhurt);
+        assert_eq!(mole.flying_saucepan, None);
+
+        let now = now + SAUCEPAN_FRAME * SAUCEPAN_FRAMES;
+        mole.hit(50, now);
+        mole.update(now + WINCE);
+        assert_eq!((mole.hp, mole.look), (50, MoleLook::Injured));
+        assert_eq!(mole.flying_saucepan, None, "there was only one");
+    }
+
+    #[test]
+    fn a_saucepan_keeps_flying_after_its_mole_is_whacked_and_the_next_mole_has_its_own() {
+        let (mut mole, now) = mole_in_saucepan();
+        mole.hit(50, now);
+
+        let config = GameConfig::for_level(Difficulty::Hard, 1);
+        mole.replace_whacked(&config, "Dot".into(), now);
+        mole.update(now + SAUCEPAN_FRAME);
+
+        assert_eq!(mole.flying_saucepan, Some(1));
+        assert!(matches!(mole.look, MoleLook::Whacked { .. }));
+        mole.update(mole.stage_ends_at);
+        mole.update(mole.stage_ends_at);
+        assert_eq!(mole.look, MoleLook::InSaucepan);
+        assert_eq!(mole.flying_saucepan, None);
+    }
+
+    #[test]
+    fn a_saucepan_still_has_to_be_drawn_once_its_mole_has_gone() {
+        let (mut mole, _) = mole_in_saucepan();
+        mole.update(mole.stage_ends_at);
+        let gone = mole.stage_ends_at;
+        mole.hit(50, gone - TINY_TIME);
+        mole.update(gone);
+        assert_eq!(mole.height, 0.0);
+
+        assert!(mole.update(gone + SAUCEPAN_FRAME).looks_changed);
+        assert!(!mole.update(gone + SAUCEPAN_FRAME).looks_changed);
     }
 
     #[test]

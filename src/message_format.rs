@@ -1,8 +1,13 @@
 // Message formats for cross-task communication
 
+use crate::animation::SPADE_ENTRY;
+use crate::config::Difficulty;
+
 use ratatui::layout::{Position, Rect};
 
 use std::collections::VecDeque;
+use std::mem::discriminant;
+use std::time::Duration;
 
 // something that happened in the game, sent from Game -> Journal
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,7 +26,8 @@ pub enum GameEvent {
     MoleEscaped {
         name: String,
     },
-    Missed, // the whacker came down on nothing
+    Missed,       // the whacker came down on nothing
+    LevelCleared, // with another to come, once the player is ready
     Won,
     Lost,
 }
@@ -29,22 +35,81 @@ pub enum GameEvent {
 // where everything was last drawn, in screen cells, sent from Renderer -> Game
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BoardLayout {
-    pub garden: Rect,     // the Garden, inside its border
-    pub holes: Vec<Rect>, // in the same order as BoardSnapshot's holes
+    pub garden: Rect,                  // the Garden, inside its border
+    pub holes: Vec<Rect>,              // in the same order as BoardSnapshot's holes
+    pub saucepans: Vec<(usize, Rect)>, // the bases of any in view, which can stick out of their holes
+    pub choices: Vec<Rect>, // the start card's difficulties, in the order of Difficulty::ALL
+    pub overlay: Option<Overlay>, // the card that was up, as all this is out of date once it changes
 }
 
 impl BoardLayout {
     pub fn hole_at(&self, position: Position) -> Option<usize> {
+        // saucepans are on top of everything, even the hole above
+        let saucepan = self
+            .saucepans
+            .iter()
+            .rfind(|(_, base)| base.contains(position));
+        if let Some(&(hole, _)) = saucepan {
+            return Some(hole);
+        }
         // holes overlap on tiny screens, where the last one drawn is on top
         self.holes.iter().rposition(|area| area.contains(position))
+    }
+
+    pub fn choice_at(&self, position: Position) -> Option<Difficulty> {
+        let mut choices = self.choices.iter().zip(Difficulty::ALL);
+        choices
+            .find(|(area, _)| area.contains(position))
+            .map(|(_, difficulty)| difficulty)
     }
 }
 
 #[derive(Debug)]
 // message to be passed between Game & Renderer
 pub enum RenderMessage {
+    Tick(Vec<RenderMessage>), // everything that changed in one tick of the game, to be drawn together
     Panel(PanelUpdate),
-    Resize, // the terminal changed size, so the screen needs a redraw
+    Overlay(Option<Overlay>), // the card to show over the garden, or None to take it away
+    Card(CardSnapshot),       // how that card looks now
+    Resize,                   // the terminal changed size, so the screen needs a redraw
+}
+
+// a card shown over the garden while the game waits for the player
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Overlay {
+    Start { selected: Difficulty },
+    LevelCleared { level: u32 },
+    Won { score: u32 },
+    Lost { level: u32, score: u32 },
+}
+
+// whether two overlays are the same kind of card, or both none, whatever is written or selected on them
+pub fn is_same_card(a: Option<Overlay>, b: Option<Overlay>) -> bool {
+    a.as_ref().map(discriminant) == b.as_ref().map(discriminant)
+}
+
+// how far a card has got with its animation
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CardSnapshot {
+    pub age: Duration,   // since it was shown, stopping once it has fully arrived
+    pub idle_frame: u32, // of what it does after that, while it waits
+    pub spade: f32,      // the difficulty the spade is over, or part of the way between two of them
+    pub mole_heights: [f32; 3], // the moles standing for Difficulty::ALL, from 0.0 to 1.0
+    pub whacked_for: Option<Duration>, // since the selected mole was whacked, to start the game
+    pub mouse: Option<Position>, // where a click would land, if that matters
+}
+
+impl Default for CardSnapshot {
+    fn default() -> Self {
+        Self {
+            age: Duration::ZERO,
+            idle_frame: 0,
+            spade: SPADE_ENTRY,
+            mole_heights: [0.0; 3],
+            whacked_for: None,
+            mouse: None,
+        }
+    }
 }
 
 // what panel to update & with what - used with RenderMessage
@@ -106,15 +171,19 @@ pub struct BoardSnapshot {
     pub max_escapes: u32,
     pub points_per_whack: u32,
     pub whacker: Option<WhackerSnapshot>, // only while the mouse is in the Garden
+    pub level: u32,
+    pub whacks: u32, // so far in this level
+    pub whacks_to_clear: u32,
 }
 
 #[derive(Debug, Clone, Default)]
 // a hole's position on the board & how its mole looks
 pub struct HoleSnapshot {
-    pub pos_x: u16,
+    pub pos_x: u16, // in half holes, so neighbors are 2 apart
     pub pos_y: u16,
     pub mole_height: f32, // 0.0 (hidden) to 1.0 (fully up)
     pub mole_look: MoleLook,
+    pub flying_saucepan: Option<u32>, // the frame of its flight, if one's been knocked off here
 }
 
 // how a mole is taking it
@@ -127,6 +196,13 @@ pub enum MoleLook {
     Whacked {
         frame: u32,
     },
+    InSaucepan, // wearing it, as a helmet
+    // only on the start screen & cards
+    Blinking,
+    Asleep {
+        frame: u32,
+    },
+    Smug,
 }
 
 // the whacker, in screen cells
@@ -154,9 +230,10 @@ pub enum PanelOps {
 }
 
 // operations to be performed on Status or Debug panel contents
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum TextPanelOp {
     Append(TextEntry),
+    ReplaceLast(TextEntry), // rewrite the newest entry, leaving the rest alone
     Replace(TextEntry),
     Clear,
 }

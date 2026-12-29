@@ -1,8 +1,10 @@
 // GameDisplay - Owned by Renderer; takes a BoardSnapshot and draws it as text art
 
 use crate::animation::{
-    AIMED_DIRT, AIMED_GRASS, BLACK_EYE, FIRST_STAR_FRAME, INJURED_FUR, NUM_STARS, POINTS,
-    STAR_TURN, STARS, WHACKED_FACE, WHACKED_FUR, WINCING_FACE, WINCING_FUR,
+    AIMED_DIRT, AIMED_GRASS, BLACK_EYE, BLADE, BLADE_EDGE, BLADE_SHINE, CLANG, CLANG_COLOR,
+    FIRST_STAR_FRAME, INJURED_FUR, NUM_STARS, POINTS, SAUCEPAN_DISTANCE, SAUCEPAN_FRAMES,
+    SAUCEPAN_TURNS, SHAFT, SNORE, STAR_TURN, STARS, WHACKED_FACE, WHACKED_FUR, WINCING_FACE,
+    WINCING_FUR,
 };
 use crate::message_format::{BoardLayout, BoardSnapshot, MoleLook};
 use crate::whacker_display;
@@ -13,10 +15,12 @@ use ratatui::{
     style::{Color, Style},
 };
 
-const GRASS: Color = Color::Indexed(82);
-const DIRT: Color = Color::Indexed(173);
-const FUR: Color = Color::Indexed(221);
-const FACE: Color = Color::Indexed(213);
+use std::f32::consts::TAU;
+
+pub const GRASS: Color = Color::Indexed(82);
+pub const DIRT: Color = Color::Indexed(173);
+pub const FUR: Color = Color::Indexed(221);
+pub const FACE: Color = Color::Indexed(213);
 
 // Largest first. Rows are centered, one cell per character.
 // The last mound row is the opening (the widest row). The full mole
@@ -170,6 +174,10 @@ impl HoleArt {
         self.mound.last().unwrap().chars().count() as u16
     }
 
+    fn head_width(&self) -> u16 {
+        self.mole[0].chars().count() as u16
+    }
+
     fn height(&self) -> u16 {
         self.mole.len() as u16 + u16::from(!self.front.is_empty())
     }
@@ -193,12 +201,18 @@ impl HoleArt {
             MoleLook::Wincing => (WINCING_FUR, WINCING_FACE),
             MoleLook::Injured => (INJURED_FUR, FACE),
             MoleLook::Whacked { .. } => (WHACKED_FUR, WHACKED_FACE),
+            // too small to have a head to put it on
+            MoleLook::InSaucepan if self.mole.len() == 1 => (BLADE, FACE),
+            MoleLook::Blinking
+            | MoleLook::Asleep { .. }
+            | MoleLook::InSaucepan
+            | MoleLook::Smug => (FUR, FACE),
         };
         for (dy, row) in self.mole.iter().take(visible).rev().enumerate() {
             let row = with_expression(row, look);
             draw_row(buf, x, opening - dy as u16, &row, |c| match c {
                 '~' => BLACK_EYE,
-                'o' | '^' | 'ω' | '>' | '<' | 'O' | 'x' | 'U' => face,
+                'o' | '^' | 'ω' | '>' | '<' | 'O' | 'x' | 'U' | '-' | 'ò' | 'ó' | '¬' => face,
                 _ => fur,
             });
         }
@@ -218,6 +232,10 @@ fn with_expression(row: &str, look: MoleLook) -> String {
         MoleLook::Wincing => (['>', '<'], 'O'),
         MoleLook::Injured => (['o', '~'], 'ω'),
         MoleLook::Whacked { .. } => (['x', 'x'], 'U'),
+        MoleLook::Blinking => (['-', '-'], 'ω'),
+        MoleLook::Asleep { .. } => (['-', '-'], 'o'),
+        MoleLook::InSaucepan => (['ò', 'ó'], 'ω'),
+        MoleLook::Smug => (['¬', '¬'], 'ω'),
     };
     let mut eyes = eyes.into_iter();
     row.chars()
@@ -240,7 +258,7 @@ fn draw_send_off(
 ) {
     let x = hole.x + hole.width / 2;
     let head = Position::new(x, hole.y);
-    let mole_width = art.mole[0].chars().count() as f32;
+    let mole_width = f32::from(art.head_width());
     let radius = (mole_width / 2.0 + 2.0, 1.0 + f32::from(art.height()) / 12.0);
     if frame >= FIRST_STAR_FRAME {
         for star in 0..NUM_STARS {
@@ -252,14 +270,20 @@ fn draw_send_off(
         }
     }
 
-    let text = format!("+{points}");
+    if points > 0 {
+        draw_caption(buf, garden, hole, &format!("+{points}"), POINTS);
+    }
+}
+
+// a few words just above a mole, or as close as the edges of the garden allow
+fn draw_caption(buf: &mut Buffer, garden: Rect, hole: Rect, text: &str, color: Color) {
     let width = text.len() as u16;
     if width <= garden.width {
-        let left = x
+        let left = (hole.x + hole.width / 2)
             .saturating_sub(width / 2)
             .clamp(garden.x, garden.right() - width);
         let y = hole.y.saturating_sub(1).max(garden.y);
-        buf.set_string(left, y, text, Style::new().fg(POINTS).bold());
+        buf.set_string(left, y, text, Style::new().fg(color).bold());
     }
 }
 
@@ -280,33 +304,39 @@ impl GameDisplay {
 
     // draw the board, returning where each hole ended up
     pub fn render(&self, frame: &mut Frame, area: Rect, snapshot: &BoardSnapshot) -> BoardLayout {
-        let area = area.intersection(frame.area());
+        self.draw(frame.buffer_mut(), area, snapshot)
+    }
+
+    // the same, for anything else with holes & moles in it
+    pub fn draw(&self, buf: &mut Buffer, area: Rect, snapshot: &BoardSnapshot) -> BoardLayout {
+        let area = area.intersection(buf.area);
         let mut layout = BoardLayout {
             garden: area,
-            holes: vec![],
+            ..BoardLayout::default()
         };
         if area.is_empty() {
             return layout;
         }
         let (columns, rows) = board_size(snapshot);
         let art = HoleArt::for_space(area.width / columns, area.height / rows);
-        let buf = frame.buffer_mut();
         let radius = art.width() / 2;
-        // Work in half cells for the staggered rows, rounding only at the end.
+        // Work in half cells for the shorter rows, rounding only at the end.
         let offset = |length: u16, half_cells: u16, count: u16| {
             (u32::from(length) * u32::from(half_cells) / (2 * u32::from(count))) as u16
         };
-        for hole in &snapshot.holes {
-            let center_x =
-                |column| area.x + offset(area.width, 2 * column + 1 + hole.pos_y % 2, columns);
+        let center_x = |pos_x| area.x + offset(area.width, pos_x + 1, columns);
+        for (i, hole) in snapshot.holes.iter().enumerate() {
             let x = center_x(hole.pos_x).min(area.right() - 1 - radius);
             let y = area.y + offset(area.height, 2 * hole.pos_y + 1, rows);
             let top = y - art.height() / 2;
             let opening = top + art.mole.len() as u16 - 1;
 
             // Join the grass to the previous mound without crossing either rim.
-            if hole.pos_x > 0 && art.mound.len() > 1 {
-                let gap = center_x(hole.pos_x - 1) + radius + 1..x - radius;
+            let previous = snapshot.holes[..i].last();
+            if let Some(previous) = previous.filter(|other| other.pos_y == hole.pos_y)
+                && art.mound.len() > 1
+            {
+                let gap = center_x(previous.pos_x) + radius + 1..x - radius;
                 for (i, col) in gap.enumerate() {
                     let blade = if i % 3 == 1 { 'v' } else { '_' };
                     buf[(col, opening)].set_char(blade).set_fg(GRASS);
@@ -326,17 +356,119 @@ impl GameDisplay {
             }
             whacker_display::draw(buf, area, whacker, art.width());
         }
+        for (i, (hole, &hole_area)) in snapshot.holes.iter().zip(&layout.holes).enumerate() {
+            let visible = art.visible_lines(hole.mole_height) as u16;
+            let head = Rect {
+                x: hole_area.x + radius - art.head_width() / 2,
+                y: hole_area.y + art.mole.len() as u16 - visible,
+                width: art.head_width(),
+                height: visible,
+            };
+            match hole.mole_look {
+                MoleLook::Whacked { frame } => {
+                    draw_send_off(buf, area, hole_area, art, frame, snapshot.points_per_whack);
+                }
+                MoleLook::Asleep { frame } if visible > 0 => draw_snores(buf, area, head, frame),
+                MoleLook::InSaucepan if visible > 0 && art.mole.len() > 1 => {
+                    let base = draw_saucepan(buf, area, hole_area, head);
+                    layout.saucepans.extend(base.map(|base| (i, base)));
+                }
+                _ => {}
+            }
+        }
         for (hole, &hole_area) in snapshot.holes.iter().zip(&layout.holes) {
-            if let MoleLook::Whacked { frame } = hole.mole_look {
-                draw_send_off(buf, area, hole_area, art, frame, snapshot.points_per_whack);
+            if let Some(frame) = hole.flying_saucepan {
+                draw_flying_saucepan(buf, area, hole_area, frame);
+                // its reward goes in the same place
+                if !matches!(hole.mole_look, MoleLook::Whacked { .. }) {
+                    draw_caption(buf, area, hole_area, CLANG, CLANG_COLOR);
+                }
             }
         }
         layout
     }
 }
 
+// Zs drifting up from a sleeping mole, one more with every frame
+fn draw_snores(buf: &mut Buffer, garden: Rect, head: Rect, frame: u32) {
+    for (i, z) in ['z', 'Z', 'z'].into_iter().take(frame as usize).enumerate() {
+        let i = i as u16;
+        let position = Position::new(head.x.wrapping_sub(2 + 2 * i), (head.y + 1).wrapping_sub(i));
+        if garden.contains(position) {
+            buf[position].set_char(z).set_fg(SNORE);
+        }
+    }
+}
+
+// a saucepan worn upside down between the ears, in the same steel as the spade, returning where its
+// base is, unless there's no room for that above the mole
+fn draw_saucepan(buf: &mut Buffer, garden: Rect, hole: Rect, head: Rect) -> Option<Rect> {
+    let (left, right) = (head.x + 1, head.right() - 1);
+    for x in left..right {
+        let color = if x == left + 1 { BLADE_SHINE } else { BLADE };
+        buf[(x, head.y)].set_char('█').set_fg(color);
+    }
+    for x in head.x.saturating_sub(head.width / 2).max(hole.x)..head.x {
+        buf[(x, head.y)].set_char('▀').set_fg(SHAFT);
+    }
+    if head.y == garden.y {
+        return None;
+    }
+    let base = Rect::new(left + 1, head.y - 1, right - left - 2, 1);
+    for position in base.positions() {
+        buf[position].set_char('▄').set_fg(BLADE_EDGE);
+    }
+    Some(base)
+}
+
+// a saucepan knocked off a mole, tumbling away to the left in an arc; like the spade, it's drawn in
+// square pixels, two to a cell, so that it can turn
+pub fn draw_flying_saucepan(buf: &mut Buffer, garden: Rect, hole: Rect, frame: u32) {
+    let (hole_width, hole_height) = (f32::from(hole.width), 2.0 * f32::from(hole.height));
+    // half its width & height, and the length of its handle
+    let radius = (hole_width / 5.0).max(1.5);
+    let depth = (radius * 0.6).max(1.0);
+    let handle = radius * 1.4;
+
+    let progress = (frame + 1) as f32 / SAUCEPAN_FRAMES as f32;
+    let x = f32::from(hole.x) + hole_width * (0.5 - SAUCEPAN_DISTANCE * progress);
+    let rise = hole_height * (2.4 * progress - 3.0 * progress * progress);
+    let y = 2.0 * f32::from(hole.y) + 1.0 - rise;
+    let (sin, cos) = (-progress * SAUCEPAN_TURNS * TAU).sin_cos();
+
+    let color_at = |pixel_x: f32, pixel_y: f32| {
+        let (right, down) = (pixel_x - x, pixel_y - y);
+        let along = right * cos + down * sin;
+        let across = down * cos - right * sin;
+        if along.abs() < radius && across.abs() < depth {
+            // the base is on top while it's worn
+            Some(if across < 0.5 - depth {
+                BLADE_EDGE
+            } else if along < 1.0 - radius {
+                BLADE_SHINE
+            } else {
+                BLADE
+            })
+        } else if (-radius - handle..=-radius).contains(&along) && across.abs() <= 0.5 {
+            Some(SHAFT)
+        } else {
+            None
+        }
+    };
+    for position in garden.positions() {
+        let (left, top) = (f32::from(position.x) + 0.5, 2.0 * f32::from(position.y));
+        let (symbol, fg, bg) = match (color_at(left, top + 0.5), color_at(left, top + 1.5)) {
+            (Some(top), Some(bottom)) => ('▀', top, bottom),
+            (Some(top), None) => ('▀', top, Color::Reset),
+            (None, Some(bottom)) => ('▄', bottom, Color::Reset),
+            (None, None) => continue,
+        };
+        buf[position].set_char(symbol).set_fg(fg).set_bg(bg);
+    }
+}
+
 // show which hole a click would land on
-fn light_up(buf: &mut Buffer, hole: Rect) {
+pub fn light_up(buf: &mut Buffer, hole: Rect) {
     for position in hole.positions() {
         let cell = &mut buf[position];
         match cell.fg {
@@ -350,7 +482,7 @@ fn light_up(buf: &mut Buffer, hole: Rect) {
 // how many columns & rows of holes the board has, counting an empty board as 1x1
 fn board_size(snapshot: &BoardSnapshot) -> (u16, u16) {
     let holes = &snapshot.holes;
-    let columns = holes.iter().map(|h| h.pos_x + 1).max().unwrap_or(1);
+    let columns = holes.iter().map(|h| h.pos_x / 2 + 1).max().unwrap_or(1);
     let rows = holes.iter().map(|h| h.pos_y + 1).max().unwrap_or(1);
     (columns, rows)
 }
@@ -358,7 +490,7 @@ fn board_size(snapshot: &BoardSnapshot) -> (u16, u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::animation::WHACKED_FRAMES;
+    use crate::animation::{SAUCEPAN_FRAMES, WHACKED_FRAMES};
     use crate::config::GameConfig;
     use crate::game::{GAME_TICK_DURATION_IN_MILLIS, MAX_HOLES, MIN_HOLES, init_holes};
     use crate::message_format::{HoleSnapshot, WhackerSnapshot};
@@ -613,7 +745,8 @@ mod tests {
         }
     }
 
-    const LOOKS: [MoleLook; 4] = [
+    const LOOKS: [MoleLook; 5] = [
+        MoleLook::InSaucepan,
         MoleLook::Unhurt,
         MoleLook::Wincing,
         MoleLook::Injured,
@@ -662,6 +795,124 @@ mod tests {
             assert!(lines[6].contains(face), "{look:?}: {}", lines[6]);
             assert!(lines[1].matches("(o ^ o)").count() == 3, "others are fine");
         }
+    }
+
+    #[test]
+    fn the_start_screens_moles_are_told_apart_by_more_than_their_labels() {
+        for panel in [Rect::new(0, 0, 80, 10), Rect::new(0, 0, 60, 6)] {
+            let looks = [
+                MoleLook::Unhurt,
+                MoleLook::Blinking,
+                MoleLook::Asleep { frame: 1 },
+                MoleLook::Asleep { frame: 2 },
+                MoleLook::InSaucepan,
+                MoleLook::Smug,
+            ];
+            let pictures = looks.map(|look| {
+                let mut snapshot = board(1, |_| 1.0);
+                snapshot.holes[0].mole_look = look;
+                draw_buffer(panel, &snapshot)
+            });
+            for (i, picture) in pictures.iter().enumerate() {
+                assert!(!pictures[..i].contains(picture), "{:?}", looks[i]);
+            }
+        }
+    }
+
+    fn is_steel(cell: &ratatui::buffer::Cell) -> bool {
+        [BLADE, BLADE_SHINE, BLADE_EDGE, SHAFT].contains(&cell.fg)
+    }
+
+    // a board with one mole up, in its saucepan
+    fn board_with_saucepan(num_holes: u64, raised: usize) -> BoardSnapshot {
+        let mut snapshot = board(num_holes, |i| if i == raised { 1.0 } else { 0.0 });
+        snapshot.holes[raised].mole_look = MoleLook::InSaucepan;
+        snapshot
+    }
+
+    #[test]
+    fn a_saucepan_can_be_seen_and_clicked_wherever_its_mole_comes_up() {
+        for panel in [GARDEN, Rect::new(0, 0, 70, 25), Rect::new(0, 0, 118, 39)] {
+            for num_holes in MIN_HOLES..=MAX_HOLES {
+                for raised in 0..num_holes as usize {
+                    let snapshot = board_with_saucepan(num_holes, raised);
+                    let mut buf = Buffer::empty(panel);
+
+                    let layout = GameDisplay::new().draw(&mut buf, panel, &snapshot);
+
+                    let pan: Vec<_> = panel.positions().filter(|p| is_steel(&buf[*p])).collect();
+                    assert!(pan.len() >= 3, "{raised}/{num_holes}: {pan:?}");
+                    for position in pan {
+                        assert_eq!(layout.hole_at(position), Some(raised), "{num_holes}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_saucepan_takes_no_clicks_from_the_moles_around_it() {
+        for panel in [GARDEN, Rect::new(0, 0, 70, 25), Rect::new(0, 0, 118, 39)] {
+            for num_holes in MIN_HOLES..=MAX_HOLES {
+                let mut snapshot = board(num_holes, |_| 1.0);
+                let mut buf = Buffer::empty(panel);
+                let without = GameDisplay::new().draw(&mut buf, panel, &snapshot);
+                for hole in &mut snapshot.holes {
+                    hole.mole_look = MoleLook::InSaucepan;
+                }
+                let layout = GameDisplay::new().draw(&mut buf, panel, &snapshot);
+
+                for position in panel.positions().filter(|p| !is_steel(&buf[*p])) {
+                    assert_eq!(
+                        layout.hole_at(position),
+                        without.hole_at(position),
+                        "{num_holes} holes at {position}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_saucepan_never_hides_the_face_under_it() {
+        for art in HOLE_ART.iter().filter(|art| art.mole.len() > 1) {
+            let panel = Rect::new(0, 0, art.width() + MIN_GAP, art.height());
+            let lines = draw(panel, &board_with_saucepan(1, 0));
+
+            assert_eq!(count(&lines, &['ò', 'ó', '^']), 3, "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_knocked_off_saucepan_flies_clear_of_the_mole_and_stays_in_the_garden() {
+        for (width, height) in [(46, 14), (70, 25), (118, 39), (3, 3)] {
+            let garden = Rect::new(5, 5, width, height);
+            let draw_frame = |flying_saucepan| {
+                let mut snapshot = board(8, |_| 1.0);
+                snapshot.holes[3].flying_saucepan = flying_saucepan;
+                let mut buf = Buffer::empty(Rect::new(0, 0, width + 10, height + 10));
+                GameDisplay::new().draw(&mut buf, garden, &snapshot);
+                buf
+            };
+            let still = draw_frame(None);
+            let mut pictures = vec![];
+            for frame in 0..SAUCEPAN_FRAMES {
+                let buf = draw_frame(Some(frame));
+                for (x, y, _) in still.diff(&buf) {
+                    assert!(garden.contains((x, y).into()), "{x}/{y}");
+                }
+                assert!(width == 3 || !pictures.contains(&buf), "frame {frame}");
+                pictures.push(buf);
+            }
+        }
+    }
+
+    #[test]
+    fn a_whacked_mole_worth_nothing_does_not_say_so() {
+        let mut snapshot = board(1, |_| 1.0);
+        snapshot.holes[0].mole_look = MoleLook::Whacked { frame: 0 };
+
+        assert_eq!(count(&draw(GARDEN, &snapshot), &['+']), 0);
     }
 
     #[test]

@@ -29,6 +29,10 @@ impl Whacker {
         self.mouse = Some(mouse);
     }
 
+    pub fn mouse(&self) -> Option<Position> {
+        self.mouse
+    }
+
     // start a new swing, cutting short any that's still going
     pub fn swing(&mut self, target: Position, hit: bool, now: Instant) {
         self.swing = Some(Swing {
@@ -40,6 +44,10 @@ impl Whacker {
 
     pub fn stop_swing(&mut self) {
         self.swing = None;
+    }
+
+    pub fn is_swinging(&self) -> bool {
+        self.swing.is_some()
     }
 
     // work out how it looks now, returning whether that's any different
