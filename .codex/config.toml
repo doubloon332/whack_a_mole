@@ -1,2 +1,2 @@
-# Codex may edit files in its own worktree without asking.
-sandbox_mode = "workspace-write"
+# Permissions come from the user's own ~/.codex/config.toml.
+# Don't set sandbox_mode here: it would switch off the user's permission profile.

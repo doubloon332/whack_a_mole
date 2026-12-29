@@ -2,16 +2,6 @@
   "permissions": {
     "allow": [
       "Edit(/src/**)",
-      "Bash(grep *)",
-      "Bash(git *)",
-      "Bash(cargo fmt)",
-      "Bash(cargo fmt *)",
-      "Bash(cargo test)",
-      "Bash(cargo test *)",
-      "Bash(cargo build)",
-      "Bash(cargo build *)",
-      "Bash(cargo clippy)",
-      "Bash(cargo clippy *)",
       "Bash(/Applications/Orca.app/Contents/Resources/bin/orca agent list *)",
       "Bash(/Applications/Orca.app/Contents/Resources/bin/orca agent read *)",
       "Bash(/Applications/Orca.app/Contents/Resources/bin/orca worktree ps *)",

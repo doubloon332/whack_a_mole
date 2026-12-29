@@ -1,20 +1,5 @@
-# Commands Codex may run without asking. Keep in step with .claude/settings.json.
-
-# every git command, including push and the ones that discard work
-prefix_rule(
-    pattern = ["git"],
-    match = ["git status", "git push origin main", "git reset --hard"],
-)
-
-prefix_rule(
-    pattern = ["grep"],
-)
-
-prefix_rule(
-    pattern = ["cargo", ["fmt", "test", "build", "clippy"]],
-    match = ["cargo fmt", "cargo test", "cargo test mole", "cargo build", "cargo clippy"],
-    not_match = ["cargo run", "cargo add serde", "cargo publish"],
-)
+# Commands Codex may run outside its sandbox without asking. Keep in step with .claude/settings.json.
+# git, grep and cargo are left out on purpose: they run inside the sandbox, which needs no rule.
 
 prefix_rule(
     pattern = ["/Applications/Orca.app/Contents/Resources/bin/orca", "agent", ["list", "read"]],

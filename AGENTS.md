@@ -48,7 +48,7 @@ The Renderer must never wait on Game or Journal, or the bounded channels could d
 - Test behaviour, including the drawn output, using ratatui's `TestBackend`.
 - Pass times in rather than sleeping.
 - `cargo test` and `cargo fmt --check` must pass. Don't add new `cargo clippy` warnings.
-- Run each cargo command on its own, without pipes, redirection or other commands joined on. The
-  plain forms are pre-approved; anything else stops to ask the user.
+- Run each cargo command on its own, without pipes, redirection or other commands joined on. They
+  run inside the agent's sandbox, so they don't need approval.
 - The garden must work on an 80x24 terminal with 5 to 25 holes.
 - Don't commit `logs/` or `target/`.
