@@ -114,9 +114,24 @@ pub const MOW: Duration = Duration::from_millis(1000);
 pub const WON_SIGN: Duration = Duration::from_millis(1000);
 pub const COUNT_UP: Duration = Duration::from_millis(700);
 pub const WON_FLOWERS: Duration = Duration::from_millis(1250);
-pub const SURRENDER: Duration = Duration::from_millis(1500);
+pub const SURRENDER: Duration = Duration::from_millis(1750);
 pub const SURRENDER_RISE: Duration = Duration::from_millis(400);
-pub const WON_ARRIVAL: Duration = Duration::from_millis(2000);
+pub const FLAG_LIFT: Duration = Duration::from_millis(450);
+pub const WON_ARRIVAL: Duration = SURRENDER
+    .saturating_add(SURRENDER_RISE)
+    .saturating_add(FLAG_LIFT);
+
+// the mole waves its flag a few times, has a breather with it hanging, and starts again
+pub const WAVE_FRAME: Duration = Duration::from_millis(50); // how often the picture changes
+pub const WAVE: Duration = Duration::from_millis(1500); // there & back
+pub const WAVES: u32 = 4;
+pub const BREATHER: Duration = Duration::from_millis(2500);
+pub const WAVE_LEAN: f32 = -7.0; // the middle of a wave, in degrees to the right of upright
+pub const WAVE_SWING: f32 = 19.0; // how far it goes either side of that; any more hides an eye
+pub const REST_LEAN: f32 = -4.0; // while it has a breather
+pub const CLOTH_LAG: f32 = 0.2; // how long the flag's loose end takes to follow the pole, in waves
+pub const SURRENDER_BLINK: u32 = 100; // frames between blinks
+pub const BLINK_FRAMES: u32 = 2;
 
 // lost: night falls, eyes open in the dark, then the moles come up with a sign of their own
 pub const NIGHTFALL: Duration = Duration::from_millis(700);
@@ -153,6 +168,12 @@ pub const PETALS: [Color; 4] = [
 // the mown lawn, the mower & the white flag
 pub const STRIPES: [Color; 2] = [Color::Indexed(22), Color::Indexed(28)];
 pub const FLAG: Color = Color::Indexed(231);
+pub const FLAG_FOLD: Color = Color::Indexed(253); // where the cloth starts to turn away
+pub const FLAG_SHADE: Color = Color::Indexed(249); // the bottom of a fold
+pub const FLAG_POLE: Color = Color::Indexed(222);
+pub const FLAG_KNOB: Color = Color::Indexed(214);
+pub const CLAWS: Color = Color::Indexed(224);
+pub const PAW: Color = Color::Indexed(94);
 
 // the garden at night
 pub const NIGHT: Color = Color::Indexed(17);

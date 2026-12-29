@@ -6,13 +6,14 @@
 // - Lost: night falls, and the moles put up a sign of their own
 
 use crate::animation::{
-    BLADE_EDGE, CLEARED_FLOWER, CLEARED_PAINT, CLEARED_SIGN, COUNT_UP, DUST, EYES, EYES_GAP,
-    FIRST_EYES, FLAG, FLOWER_GROWTH, GRIP, IMPACT_FRAME, IMPACT_FRAMES, LAST_SWING, LETTER_GAP,
-    LETTER_RISE, LOST_PAINT, LOST_SIGN, MOON, MOW, NIGHT, NIGHTFALL, OLD_PAINT, OLD_WOOD,
-    OLD_WOOD_DARK, OLD_WOOD_LIGHT, PAINT, SAUCEPAN_FRAME, SAUCEPAN_FRAMES, SHAFT, SIGN_FALL,
-    SIGN_PUSH, SPADE_WAVE, START_ARRIVAL, STRIPES, STUNNED_PART, SURRENDER, SURRENDER_RISE,
-    SWING_FALL, SWING_LIFT, SWING_REST, WHACKED_FRAME, WHACKED_FRAMES, WON_ARRIVAL, WON_FLOWERS,
-    WON_PAINT, WON_SIGN, frame_at, progress, settle, spring,
+    BLADE_EDGE, BLINK_FRAMES, CLEARED_FLOWER, CLEARED_PAINT, CLEARED_SIGN, COUNT_UP, DUST, EYES,
+    EYES_GAP, FIRST_EYES, FLAG_LIFT, FLOWER_GROWTH, GRIP, IDLE_FRAME, IMPACT_FRAME, IMPACT_FRAMES,
+    LAST_SWING, LETTER_GAP, LETTER_RISE, LOST_PAINT, LOST_SIGN, MOON, MOW, NIGHT, NIGHTFALL,
+    OLD_PAINT, OLD_WOOD, OLD_WOOD_DARK, OLD_WOOD_LIGHT, PAINT, SAUCEPAN_FRAME, SAUCEPAN_FRAMES,
+    SHAFT, SIGN_FALL, SIGN_PUSH, SPADE_WAVE, START_ARRIVAL, STRIPES, STUNNED_PART, SURRENDER,
+    SURRENDER_BLINK, SURRENDER_RISE, SWING_FALL, SWING_LIFT, SWING_REST, WAVE_FRAME, WHACKED_FRAME,
+    WHACKED_FRAMES, WON_ARRIVAL, WON_FLOWERS, WON_PAINT, WON_SIGN, frame_at, progress, settle,
+    spring,
 };
 use crate::config::{Difficulty, NUM_LEVELS};
 use crate::game_display::{self, DIRT, FACE, FUR, GRASS, GameDisplay};
@@ -23,6 +24,7 @@ use crate::scenery::{
     Posts, Scene, Sign, TITLE, TITLE_O, Wood, draw_flower, draw_plank, draw_soil,
 };
 use crate::whacker_display;
+use crate::white_flag::WhiteFlag;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
@@ -548,7 +550,6 @@ fn swing(target: Position, age: Duration, start: Duration) -> WhackerSnapshot {
 
 const STRIPE_ROWS: u16 = 2;
 const FLOWER_SPACING: u16 = 4;
-const FLAG_ROWS: [&str; 4] = ["#######"; 4];
 
 fn draw_won(scene: &mut Scene, score: u32, card: &CardSnapshot) {
     // it takes up the same space all the time it's counting up
@@ -568,45 +569,107 @@ fn draw_won(scene: &mut Scene, score: u32, card: &CardSnapshot) {
         return;
     };
     mow(scene, progress(card.age, Duration::ZERO, MOW));
-    let posts = sign.posts(scene, iter::empty(), plan.ground.height.saturating_sub(1));
-    drop_sign(scene, &sign, &plan, &posts, card.age, WON_SIGN);
-    if !plan.has_ground() || card.age < MOW {
-        return;
-    }
 
     let ground = plan.ground;
+    // Center the mole and its outstretched flag as a pair.
+    // Limit the size of the mound on tall, narrow terminals too.
+    let width = ground.width.saturating_sub(25).clamp(19, 37);
     let hole_area = Rect {
-        x: ground.x + ground.width / 4,
-        width: ground.width / 2,
+        x: ground.x + (ground.width - width) / 2 - 5,
+        width,
         ..ground
     };
-    let hole = find_holes(scene, hole_area, 1)[0];
-    let spade_scale = f32::from(ground.height) / 7.5;
-    let spade_x = f32::from(ground.right()) - 2.0 * spade_scale - 1.9;
+    // hang the sign higher if there's room, so that the flag can be waved over the mole's head
+    let mut ceiling = ground.y;
+    let mut flag = None;
+    if plan.has_ground() {
+        let hole = find_holes(scene, hole_area, 1)[0];
+        let paw = opening(hole).y;
+        let wanted = WhiteFlag::new(2 * (paw - hole.y));
+        let highest = scene.area.y + Sign::HEIGHT;
+        ceiling = paw.saturating_sub(wanted.rows()).clamp(highest, ground.y);
+        flag = Some(wanted.fitted(paw - ceiling));
+    }
+    let sign_top = i32::from(ceiling - Sign::HEIGHT);
 
-    let left = ground.x + 3..hole.x.saturating_sub(1);
-    let right = hole.right() + 5..(spade_x - 2.0 * spade_scale) as u16 - 1;
+    if card.age >= WON_SIGN {
+        let fallen = progress(card.age, WON_SIGN, SIGN_FALL).powi(2);
+        let travel = ceiling - scene.area.y;
+        let top = sign_top - ((1.0 - fallen) * f32::from(travel)).round() as i32;
+        let left = scene.area.x + (scene.area.width - sign.width()) / 2;
+        for x in [left + 1, left + sign.width() - 2] {
+            for y in 2 * i32::from(scene.area.y)..=2 * top {
+                scene.pixel(x.into(), y, SHAFT);
+            }
+        }
+        sign.draw(scene, top, &sign.posts(scene, iter::empty(), 0));
+    }
+    let Some(flag) = flag.filter(|_| card.age >= MOW) else {
+        return;
+    };
+
+    let risen = settle(progress(card.age, SURRENDER, SURRENDER_RISE));
+    let hole = draw_moles(scene.buf, hole_area, &[(risen, MoleLook::Injured)])[0];
+    let spade_scale = (f32::from(ground.height) / 7.5).min(f32::from(ground.width) / 36.0);
+    let spade_x = f32::from(ground.right()) - 2.0 * spade_scale - 1.9;
+    let limit = (spade_x - 2.0 * spade_scale) as u16 - 1;
+
+    let left = ground.x + 2..hole.x.saturating_sub(2);
+    let right = hole.right() + 15..limit.saturating_sub(2);
     let spots: Vec<u16> = left
         .step_by(FLOWER_SPACING.into())
         .chain(right.step_by(FLOWER_SPACING.into()))
         .collect();
     let last_to_grow = WON_ARRIVAL.saturating_sub(WON_FLOWERS + FLOWER_GROWTH);
+    let breeze = frame_at(WAVE_FRAME * card.idle_frame, IDLE_FRAME);
     for (i, &x) in spots.iter().enumerate() {
         let start = WON_FLOWERS + last_to_grow * i as u32 / spots.len() as u32;
         let growth = settle(progress(card.age, start, FLOWER_GROWTH));
         let y = ground.bottom() - 1 - i as u16 % 2;
-        // shorter on the right, to keep clear of the flag
-        let stem = ground.height / 3 - u16::from(x > hole.x);
-        let bent = is_bent(i, spots.len(), card.idle_frame);
+        let stem = ground.height / 3;
+        let bent = is_bent(i, spots.len(), breeze);
         draw_flower(scene, (x.into(), y.into()), stem, growth, i, bent);
     }
 
-    if card.age >= SURRENDER {
-        let risen = settle(progress(card.age, SURRENDER, SURRENDER_RISE));
-        draw_moles(scene.buf, hole_area, &[(risen, MoleLook::Injured)]);
-        draw_white_flag(scene, hole, risen, card.idle_frame);
+    let lift = settle(progress(card.age, SURRENDER + SURRENDER_RISE, FLAG_LIFT));
+    if lift > 0.0 {
+        if card.idle_frame % SURRENDER_BLINK >= SURRENDER_BLINK - BLINK_FRAMES
+            && let Some(eye) = hole.positions().find(|p| scene.buf[*p].symbol() == "o")
+        {
+            scene.buf[eye].set_char('-');
+        }
+        let space = Rect::new(
+            ground.x,
+            ceiling,
+            limit - ground.x,
+            ground.bottom() - ceiling,
+        );
+        let face = find_face(scene, hole);
+        flag.draw(
+            &mut Scene::new(scene.buf, space),
+            opening(hole),
+            face,
+            lift,
+            WAVE_FRAME * card.idle_frame,
+        );
     }
-    plant_spade(scene, ground, spade_x, spade_scale, card.age);
+    plant_spade(
+        &mut Scene::new(scene.buf, ground),
+        ground,
+        spade_x,
+        spade_scale,
+        card.age,
+    );
+}
+
+// from one eye to the other & down to the mouth of an injured mole, once it's all the way up
+fn find_face(scene: &Scene, hole: Rect) -> Rect {
+    let black_eye = hole.positions().find(|p| scene.buf[*p].symbol() == "~");
+    black_eye.map_or(Rect::ZERO, |eye| {
+        let Position { x, y } = opening(hole);
+        let half = eye.x - x;
+        Rect::new(x - half, eye.y, 2 * half + 1, y - eye.y)
+    })
 }
 
 // stripes, mown one way then the other, over whatever was there
@@ -637,22 +700,6 @@ fn mow(scene: &mut Scene, mown: f32) {
             for i in [length, length + 4] {
                 scene.pixel(column(i), 2 * top + 3, BLADE_EDGE);
             }
-        }
-    }
-}
-
-// a flag in the mole's paw, flapping
-fn draw_white_flag(scene: &mut Scene, hole: Rect, risen: f32, idle_frame: u32) {
-    let pole = i32::from(hole.right()) - 1;
-    let base = i32::from(hole.bottom()) - 2;
-    let top = base - (risen * f32::from(hole.height - 2)).round() as i32;
-    for y in top..=base {
-        scene.put(pole, y, '│', SHAFT);
-    }
-    for (row, pixels) in (2 * top..).zip(FLAG_ROWS) {
-        for column in 0..(pixels.len() as f32 * risen) as i32 {
-            let ripple = i32::from((column + idle_frame as i32) % 8 >= 4);
-            scene.pixel(pole + 1 + column, row + ripple, FLAG);
         }
     }
 }
@@ -804,7 +851,8 @@ fn draw_gloating_moles(scene: &mut Scene, area: Rect, risen: f32, idle_frame: u3
 mod tests {
     use super::*;
     use crate::animation::{
-        AIM, CLEARED_ARRIVAL, LOST_ARRIVAL, PEEK, SPADE_ENTRY, WOOD, WOOD_DARK,
+        AIM, BREATHER, CLEARED_ARRIVAL, FLAG, FLAG_FOLD, FLAG_KNOB, FLAG_POLE, FLAG_SHADE,
+        LOST_ARRIVAL, PEEK, POLLEN, SPADE_ENTRY, WAVE, WAVES, WOOD, WOOD_DARK,
     };
 
     // the whole of an 80x24 terminal above the controls, and the garden inside its border
@@ -1159,6 +1207,197 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_hanging_sign_lands_without_kicking_dirt_onto_its_bottom_edge() {
+        let landing = drawn(&WON, &at(&WON, WON_SIGN + SIGN_FALL, 0));
+        let final_frame = drawn(&WON, &arrived(&WON, 0));
+        for x in GARDEN.x..GARDEN.right() {
+            let p = (x, GARDEN.y + Sign::HEIGHT - 1);
+            assert_eq!(landing[p], final_frame[p]);
+        }
+    }
+
+    // the garden on 80x24, 100x30, 120x40, 160x50 & 200x60 terminals
+    const COMMON_GARDENS: [(u16, u16); 5] = [(46, 14), (58, 18), (70, 25), (94, 32), (118, 39)];
+
+    fn won_in(garden: Rect, card: &CardSnapshot) -> Buffer {
+        let mut buf = Buffer::empty(garden);
+        draw(&mut buf, garden, garden, &WON, card);
+        buf
+    }
+
+    // where the flag's cloth is, leaving out the flowers' white petals & the steel of Bob's spade
+    fn find_cloth(buf: &Buffer) -> Vec<(i32, i32)> {
+        let spade = find(buf, &[GRIP]).iter().map(|(x, _)| x - 4).min();
+        let flowers = find(buf, &[POLLEN]);
+        let is_petal = |(x, y): (i32, i32)| {
+            let is_near = |flower: &(i32, i32)| (x - flower.0).abs() + (y - flower.1).abs() <= 2;
+            flowers.iter().any(is_near)
+        };
+        let mut cloth = find(buf, &[FLAG, FLAG_FOLD, FLAG_SHADE]);
+        cloth.retain(|p| !is_petal(*p) && Some(p.0) < spade);
+        cloth
+    }
+
+    // where any of some colors are, in pixels
+    fn find(buf: &Buffer, colors: &[Color]) -> Vec<(i32, i32)> {
+        let found = |p: Position| {
+            let cell = &buf[p];
+            let halves = match cell.symbol() {
+                "▀" => [cell.fg, cell.bg],
+                "▄" => [cell.bg, cell.fg],
+                _ => [cell.bg; 2],
+            };
+            (0..)
+                .zip(halves)
+                .filter(|(_, color)| colors.contains(color))
+                .map(move |(half, _)| (p.x.into(), 2 * i32::from(p.y) + half))
+        };
+        buf.area.positions().flat_map(found).collect()
+    }
+
+    fn paw(buf: &Buffer) -> i32 {
+        let grip = buf.area.positions().find(|p| buf[*p].symbol() == "≡");
+        grip.expect("claws around the pole").x.into()
+    }
+
+    // waving & having a breather
+    fn all_waves() -> impl Iterator<Item = u32> {
+        0..(WAVE * WAVES + BREATHER).div_duration_f32(WAVE_FRAME) as u32
+    }
+
+    #[test]
+    fn surrender_keeps_the_whole_sign_clear() {
+        for width in [30, 40, 45, 46, 58, 70, 95, 180] {
+            for height in [12, 13, 14, 15, 17, 20, 25, 29, 33, 60] {
+                let garden = Rect::new(0, 0, width, height);
+                // the sign has landed & the mole hasn't come up yet
+                let before = won_in(garden, &at(&WON, SURRENDER, 0));
+                let sign: Vec<_> = garden
+                    .positions()
+                    .filter(|p| [WOOD, WOOD_DARK].contains(&before[*p].bg))
+                    .collect();
+                assert!(!sign.is_empty());
+                for frame in all_waves().step_by(5) {
+                    let after = won_in(garden, &arrived(&WON, frame));
+                    for &p in &sign {
+                        assert_eq!(after[p], before[p], "{garden:?} {p:?} frame {frame}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_wave_takes_the_flag_to_both_sides_with_the_cloth_trailing_behind() {
+        for (width, height) in COMMON_GARDENS {
+            let garden = Rect::new(0, 0, width, height);
+            let moments: Vec<_> = all_waves()
+                .map(|frame| {
+                    let buf = won_in(garden, &arrived(&WON, frame));
+                    let tip = find(&buf, &[FLAG_KNOB])[0].0;
+                    let cloth = find_cloth(&buf);
+                    let left = cloth.iter().map(|(x, _)| tip - x).max().unwrap();
+                    let right = cloth.iter().map(|(x, _)| x - tip).max().unwrap();
+                    (tip - paw(&buf), left, right)
+                })
+                .collect();
+
+            let place = format!("{width}x{height}: {moments:?}");
+            assert!(moments.iter().any(|(tip, ..)| *tip <= -3), "{place}");
+            assert!(moments.iter().any(|(tip, ..)| *tip >= 1), "{place}");
+            // all on one side of the pole, then all on the other
+            let is_left = |(_, left, right): &(i32, i32, i32)| *left >= 4 && *right <= 0;
+            let is_right = |(_, left, right): &(i32, i32, i32)| *left <= 0 && *right >= 4;
+            assert!(moments.iter().any(is_left), "{place}");
+            assert!(moments.iter().any(is_right), "{place}");
+        }
+    }
+
+    #[test]
+    fn the_flag_stays_smaller_than_the_mole_and_never_hides_its_face() {
+        // how much cloth there is in each garden, in pixels
+        for ((width, height), size) in COMMON_GARDENS.into_iter().zip([28, 28, 54, 130, 130]) {
+            for frame in all_waves() {
+                let garden = Rect::new(0, 0, width, height);
+                let buf = won_in(garden, &arrived(&WON, frame));
+                let text = text(&buf);
+                let cloth = find_cloth(&buf).len();
+                assert!(cloth <= size * 5 / 4, "{cloth} at {frame}:\n{text}");
+                // it's bunched up & partly behind the head for a moment as it turns
+                assert!(cloth >= size / 8, "{cloth} at {frame}:\n{text}");
+                let face = ["~", "^", "ω"].map(|part| text.matches(part).count());
+                assert_eq!(face, [1; 3], "{width}x{height} at {frame}:\n{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_flag_has_air_above_it_and_the_mole_has_only_one_resting_paw() {
+        for (w, h) in [(46, 14), (70, 25), (118, 39)] {
+            let area = Rect::new(0, 0, w, h);
+            let mut buf = Buffer::empty(area);
+            draw(&mut buf, area, area, &WON, &arrived(&WON, 0));
+            assert_eq!(text(&buf).matches('(').count(), 4);
+            let first = area
+                .positions()
+                .find(|p| [buf[*p].fg, buf[*p].bg].contains(&FLAG_KNOB))
+                .unwrap();
+            assert!(STRIPES.contains(&buf[first].fg));
+        }
+    }
+
+    #[test]
+    fn surrender_keeps_moving_for_a_minute_and_blinks_the_good_eye() {
+        let mut last = drawn(&WON, &arrived(&WON, 0));
+        let mut still_for = 0;
+        let mut blinks = 0;
+        for frame in 1..=1200 {
+            let buf = drawn(&WON, &arrived(&WON, frame));
+            still_for = if buf == last { still_for + 1 } else { 0 };
+            assert!(still_for < 6, "still at {frame}");
+            if text(&buf).contains("- ^ ~") {
+                blinks += 1;
+            }
+            last = buf;
+        }
+        assert!((10..40).contains(&blinks), "{blinks}");
+    }
+
+    #[test]
+    fn the_cloth_has_no_holes() {
+        for (width, height) in COMMON_GARDENS {
+            for frame in all_waves() {
+                let garden = Rect::new(0, 0, width, height);
+                let buf = won_in(garden, &arrived(&WON, frame));
+                let cloth = find_cloth(&buf);
+                // the pole goes in front of it
+                let filled = [&cloth[..], &find(&buf, &[FLAG_POLE, FLAG_KNOB])].concat();
+                for (x, y) in cloth.iter().map(|(x, y)| (x + 1, *y)) {
+                    let around = [(x + 1, y), (x, y - 1), (x, y + 1)];
+                    assert!(
+                        filled.contains(&(x, y)) || !around.iter().all(|p| cloth.contains(p)),
+                        "{width}x{height}: hole at {x},{y}, frame {frame}\n{}",
+                        text(&buf)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_paw_swings_with_the_flag() {
+        let (paws, tips): (Vec<_>, Vec<_>) = all_waves()
+            .map(|frame| {
+                let buf = drawn(&WON, &arrived(&WON, frame));
+                (paw(&buf), find(&buf, &[FLAG_KNOB])[0].0)
+            })
+            .unzip();
+        let reach = |places: &[i32]| places.iter().max().unwrap() - places.iter().min().unwrap();
+        assert_eq!(reach(&paws), 2);
+        assert!(reach(&tips) > reach(&paws) + 2);
     }
 
     #[test]

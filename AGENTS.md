@@ -30,6 +30,7 @@ between tasks with locks.
 - `game_display.rs`: draws the garden. The only code that knows where holes are on screen.
 - `overlay_display.rs`: draws the start screen and the cards shown while the game waits for the
   player. `Game::overlay` is the only record of which is up; the moles only move while there isn't one.
+- `white_flag.rs`: how the last mole waves its flag on the winning card, and drawing it.
 - `card.rs`: how far a card has got with its animation. Like the whacker, it's only for show.
 - `scenery.rs`: signs, lettering, flowers and soil for the cards.
 - `config.rs`: difficulties, levels, garden shapes, moles, HP, damage, escapes and mole timings. Don't

@@ -17,6 +17,7 @@ mod thoughts;
 mod tracing_layer;
 mod whacker;
 mod whacker_display;
+mod white_flag;
 
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;

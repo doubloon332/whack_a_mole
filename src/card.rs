@@ -3,7 +3,7 @@
 
 use crate::animation::{
     CHOOSE, CLEARED_ARRIVAL, IDLE_FRAME, LOST_ARRIVAL, MOLES_ENTER, PEEK, START_ARRIVAL,
-    WON_ARRIVAL, frame_at, progress, settle,
+    WAVE_FRAME, WON_ARRIVAL, frame_at, progress, settle,
 };
 use crate::config::Difficulty;
 use crate::message_format::{CardSnapshot, Overlay};
@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 pub struct Card {
     shown_at: Instant,
     arrival: Duration,
+    idle_step: Duration,
     choice: Option<Choice>, // only on the start screen
     whacked_at: Option<Instant>,
     mouse: Option<Position>,
@@ -50,6 +51,11 @@ impl Card {
         };
         Self {
             shown_at: now,
+            idle_step: if matches!(overlay, Overlay::Won { .. }) {
+                WAVE_FRAME
+            } else {
+                IDLE_FRAME
+            },
             arrival,
             choice,
             whacked_at: None,
@@ -87,7 +93,7 @@ impl Card {
         let old_snapshot = self.snapshot;
         let elapsed = now.saturating_duration_since(self.shown_at);
         self.snapshot.age = elapsed.min(self.arrival);
-        self.snapshot.idle_frame = frame_at(elapsed.saturating_sub(self.arrival), IDLE_FRAME);
+        self.snapshot.idle_frame = frame_at(elapsed.saturating_sub(self.arrival), self.idle_step);
         if let Some(choice) = &self.choice {
             (self.snapshot.spade, self.snapshot.mole_heights) = choice.positions(now);
         }
@@ -133,7 +139,6 @@ mod tests {
         for (overlay, arrival) in [
             (START, START_ARRIVAL),
             (Overlay::LevelCleared { level: 1 }, CLEARED_ARRIVAL),
-            (Overlay::Won { score: 1 }, WON_ARRIVAL),
             (Overlay::Lost { level: 1, score: 1 }, LOST_ARRIVAL),
         ] {
             let now = Instant::now();
@@ -147,6 +152,18 @@ mod tests {
             assert_eq!(card.snapshot.age, arrival);
             assert_eq!(card.snapshot.idle_frame, 1);
         }
+    }
+
+    #[test]
+    fn surrender_updates_faster_than_the_other_cards_but_at_most_twenty_times_a_second() {
+        let now = Instant::now();
+        let mut card = Card::new(Overlay::Won { score: 1 }, now);
+        let landed = now + WON_ARRIVAL;
+        assert!(card.update(landed));
+        assert!(!card.update(landed + Duration::from_millis(49)));
+        assert!(card.update(landed + Duration::from_millis(80)));
+        assert_eq!(card.snapshot.idle_frame, 1);
+        assert_eq!(card.snapshot.age, WON_ARRIVAL);
     }
 
     #[test]
