@@ -5,11 +5,133 @@ use rules::*;
 
 #[tokio::test]
 async fn replay_tells_the_same_story_twice() {
-    let story = replay(7).await;
-    assert!(story.contains("Level 1") && story.contains('x'), "{story}");
-    assert_eq!(story, replay(7).await);
-    assert!(story.matches("Level 1").count() == 2 && story.contains("No broken rules"));
-    assert!(story.lines().next().unwrap().len() < 120);
+    async fn opening(seed: u64) -> Story {
+        let mut story = Story::default();
+        play(seed, &mut story, Some(Duration::from_secs(8)))
+            .await
+            .unwrap();
+        story
+    }
+    let story = opening(3).await;
+    assert_eq!(story, opening(3).await);
+    assert_ne!(story, opening(8).await);
+    assert!(story.lines.iter().any(|s| s.contains("Level 1")));
+}
+
+#[test]
+fn many_events_cannot_push_the_action_that_caused_them_out_of_the_story() {
+    let mut story = Story::default();
+    story.resize(80, 24);
+    for i in 0..HISTORY {
+        story.remember(format!("Click {i}"));
+    }
+    story.events(
+        &vec![Missed; HISTORY + 1],
+        &BoardSnapshot::default(),
+        Difficulty::Medium,
+    );
+    let report = story.report(
+        7,
+        Finding::BrokenRule(BrokenRule {
+            seed: 7,
+            rule: "Wrong target",
+            detail: "A miss".into(),
+        }),
+    );
+    assert!(report.contains("80x24") && report.contains("Wrong target"));
+    assert!(
+        report.contains("Click 0")
+            && report
+                .lines()
+                .any(|s| s.contains("Click 7") && s.contains("Missed"))
+    );
+}
+
+#[tokio::test]
+async fn a_choice_is_predicted_before_the_card_changes() {
+    let table = Table::new(1, 80, 24).await;
+    let mut rules = Rules::default();
+    let at = middle(table.layout().choices[0]);
+    let expected = rules.expect(&table, Input::Click(at, 1));
+    let wrong = Some(Overlay::Start {
+        selected: Difficulty::Hard,
+    });
+    assert!(
+        rules
+            .check(&[], table.board(), wrong, TICK, &expected)
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn health_armour_and_stage_length_come_from_the_level() {
+    let mut table = Table::new(1, 80, 24).await;
+    table.press(KeyCode::Char('3'));
+    table.press(KeyCode::Enter);
+    while table.overlay().is_some() {
+        table.tick().await;
+    }
+    let mut rules = Rules::default();
+    rules.start(Difficulty::Hard, 1);
+    let mut moles = table.moles().to_vec();
+    let now = table.elapsed();
+    rules.check_moles(&moles, &[], now).unwrap();
+    moles[0].name.push('!');
+    assert!(rules.clone().check_moles(&moles, &[], now).is_err());
+    moles[0] = table.moles()[0].clone();
+    moles[0].hp /= 2;
+    assert!(rules.clone().check_moles(&moles, &[], now).is_err());
+    moles[0] = table.moles()[0].clone();
+    moles[0].has_saucepan = false;
+    assert!(rules.clone().check_moles(&moles, &[], now).is_err());
+    moles[0] = table.moles()[0].clone();
+    assert!(
+        rules
+            .clone()
+            .check_moles(&moles, &[], now + LEVEL_LIMIT)
+            .is_err()
+    );
+    moles[0].stage = crate::mole::MoleStage::Sinking;
+    moles[0].height = 0.01;
+    rules.check_moles(&moles, &[], now + TICK).unwrap();
+    let escaped = MoleEscaped {
+        name: moles[0].name.clone(),
+    };
+    let wrong = MoleEscaped {
+        name: moles[1].name.clone(),
+    };
+    for events in [vec![], vec![wrong], vec![escaped.clone(), escaped.clone()]] {
+        assert!(
+            rules
+                .clone()
+                .check_moles(table.moles(), &events, now + 2 * TICK)
+                .is_err()
+        );
+    }
+    rules
+        .check_moles(table.moles(), &[escaped], now + 2 * TICK)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn actual_cells_show_a_hole_and_only_a_raised_mole() {
+    let mut table = Table::new(1, 80, 24).await;
+    table.press(KeyCode::Enter);
+    while table.overlay().is_some() {
+        table.tick().await;
+    }
+    let empty = table.buffer().clone();
+    let down = table.board().clone();
+    let mut layout = table.layout().clone();
+    check_cells(&down, &layout, &empty).unwrap();
+    layout.holes[0].y += 1;
+    assert!(check_cells(&down, &layout, &empty).is_err());
+    while !table.moles().iter().any(|m| m.height == 1.0) {
+        table.tick().await;
+    }
+    check_cells(table.board(), &table.layout(), table.buffer()).unwrap();
+    assert!(check_cells(table.board(), &table.layout(), &empty).is_err());
+    assert!(check_cells(&down, &table.layout(), table.buffer()).is_err());
 }
 
 #[tokio::test]
@@ -28,6 +150,27 @@ async fn a_panicking_game_still_has_one_finding() {
 }
 
 #[test]
+fn missing_loss_reports_the_escape_limit() {
+    let mut rules = Rules::default();
+    rules.start(Difficulty::Medium, 1);
+    let limit = GameConfig::for_level(Difficulty::Medium, 1).max_escapes;
+    let events = vec![MoleEscaped { name: "A".into() }; limit as usize];
+    let (_, message) = rules
+        .check(
+            &events,
+            &BoardSnapshot::default(),
+            None,
+            TICK,
+            &Expected::default(),
+        )
+        .unwrap_err();
+    assert!(
+        message.contains("loss") && message.contains(&limit.to_string()),
+        "{message}"
+    );
+}
+
+#[test]
 fn counters_follow_events_even_between_levels() {
     let mut rules = Rules::default();
     let mut board = BoardSnapshot {
@@ -42,15 +185,25 @@ fn counters_follow_events_even_between_levels() {
         .holes
         .resize(config.num_moles as usize, Default::default());
     let check = |events: &[GameEvent], board: &BoardSnapshot, card, time| {
-        rules.clone().check(events, board, card, time, false, &[])
+        rules
+            .clone()
+            .check(events, board, card, time, &Expected::default())
     };
     let now = Duration::ZERO;
     assert!(check(&[LevelStarted { level: 2 }], &board, None, now).is_err());
     rules
-        .check(&[LevelStarted { level: 1 }], &board, None, now, false, &[])
+        .check(
+            &[LevelStarted { level: 1 }],
+            &board,
+            None,
+            now,
+            &Expected::default(),
+        )
         .unwrap();
     let check = |events: &[GameEvent], board: &BoardSnapshot, card, time| {
-        rules.clone().check(events, board, card, time, false, &[])
+        rules
+            .clone()
+            .check(events, board, card, time, &Expected::default())
     };
     assert!(check(&[LevelStarted { level: 1 }], &board, None, now).is_err());
     assert!(check(&[MoleEscaped { name: "A".into() }], &board, None, now).is_err());
@@ -105,8 +258,7 @@ async fn a_click_must_match_what_was_drawn() {
                 table.board(),
                 table.overlay(),
                 TICK,
-                false,
-                &[]
+                &Expected::default()
             )
             .is_err()
     );
@@ -119,8 +271,7 @@ async fn a_click_must_match_what_was_drawn() {
                 table.board(),
                 table.overlay(),
                 table.elapsed(),
-                false,
-                &[],
+                &Expected::default(),
             )
             .unwrap();
     }
@@ -129,24 +280,12 @@ async fn a_click_must_match_what_was_drawn() {
     }
     let mole = table.moles().iter().find(|m| m.height > 0.0).unwrap();
     let at = middle(table.layout().holes[mole.hole_index]);
-    let expected = expected_clicks(
-        &table,
-        at,
-        10,
-        &GameConfig::for_level(Difficulty::Medium, 1),
-    );
-    assert!(matches!(expected.last(),Some(MoleWhacked{name}) if name==&mole.name));
+    let expected = rules.expect(&table, Input::Click(at, 10));
+    assert!(matches!(expected.clicks.last(),Some(MoleWhacked{name}) if name==&mole.name));
     assert!(
         rules
             .clone()
-            .check(
-                &[hit],
-                table.board(),
-                None,
-                table.elapsed(),
-                false,
-                &expected
-            )
+            .check(&[hit], table.board(), None, table.elapsed(), &expected)
             .is_err()
     );
     for _ in 0..10 {
@@ -154,21 +293,14 @@ async fn a_click_must_match_what_was_drawn() {
     }
     let events = table.tick().await;
     rules
-        .check(
-            &events,
-            table.board(),
-            None,
-            table.elapsed(),
-            false,
-            &expected,
-        )
+        .check(&events, table.board(), None, table.elapsed(), &expected)
         .unwrap();
-    assert!(expected_clicks(&table, at, 1, &GameConfig::default()).is_empty());
+    assert!(rules.expect(&table, Input::Click(at, 1)).clicks.is_empty());
     let mut board = table.board().clone();
     board.score = 0;
     assert!(
         rules
-            .check(&[], &board, None, table.elapsed(), false, &[])
+            .check(&[], &board, None, table.elapsed(), &Expected::default())
             .is_err()
     );
 }
@@ -180,13 +312,7 @@ async fn bad_names_holes_and_drawing_are_caught() {
     let board = table.board();
     let mut layout = table.layout().clone();
     let check = |moles: &[crate::mole::Mole], layout: &BoardLayout| {
-        check_draw(
-            board,
-            moles,
-            layout,
-            table.overlay(),
-            Rect::new(0, 0, 80, 24),
-        )
+        check_board_and_layout(board, moles, layout, Rect::new(0, 0, 80, 24))
     };
     check(&moles, &layout).unwrap();
     let mut missing = layout.clone();

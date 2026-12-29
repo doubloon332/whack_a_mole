@@ -12,6 +12,7 @@ use rand::SeedableRng;
 use rand::rngs::SmallRng;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use tokio::sync::{mpsc, watch};
 
@@ -158,6 +159,11 @@ impl Table {
 
     // ---- What the player can see ----
 
+    // the last picture drawn, which is out of date if pictures are being skipped
+    pub fn buffer(&self) -> &Buffer {
+        self.terminal.backend().buffer()
+    }
+
     pub fn board(&self) -> &BoardSnapshot {
         self.screen.board().expect("there's always a Garden")
     }
@@ -195,7 +201,6 @@ mod tests {
     use crate::game::init_holes;
     use crate::game_display::GameDisplay;
     use crate::message_format::HoleSnapshot;
-    use ratatui::buffer::Buffer;
 
     async fn table_at_level_one(seed: u64) -> Table {
         let mut table = Table::new(seed, 80, 24).await;

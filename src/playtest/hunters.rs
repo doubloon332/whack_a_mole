@@ -7,14 +7,14 @@ use super::report::{BrokenRule, Finding};
 use super::table::Table;
 use crate::config::{Difficulty, GameConfig, NUM_LEVELS};
 use crate::message_format::{BoardLayout, BoardSnapshot, GameEvent, MoleLook, Overlay};
-use crossterm::event::KeyCode;
+use crossterm::event::{KeyCode, MouseButton, MouseEventKind};
 use futures_util::FutureExt;
 use rand::{RngExt, SeedableRng, rngs::SmallRng};
 use ratatui::layout::{Position, Rect};
 use std::{collections::VecDeque, panic::AssertUnwindSafe, time::Duration};
 use tokio::{sync::mpsc, task::JoinSet};
 
-// About twenty seconds with eight games running at once.
+// One game per available core, about 200 seconds of CPU time in all.
 const GAMES: u64 = 416;
 const AIM_CHANCES: [f64; 4] = [0.0, 0.03, 0.25, 0.8];
 const RESIZE_CHANCES: [f64; 4] = [0.0, 0.0, 0.005, 0.04];
@@ -23,6 +23,8 @@ const ENTER_CHANCE: f64 = 0.2;
 const KEY_CHANCE: f64 = 0.04;
 const RANDOM_MOUSE_CHANCE: f64 = 0.12;
 const MOVE_CHANCE: f64 = 0.25;
+const OTHER_MOUSE_CHANCE: f64 = 0.15;
+const ENTER_AND_CLICK_CHANCE: f64 = 0.5;
 const BURST_CHANCE: f64 = 0.2;
 const PAN_CHANCE: f64 = 0.5;
 const LARGE: (u16, u16) = (320, 120);
@@ -53,7 +55,7 @@ pub async fn run(tx: mpsc::Sender<Finding>) {
         }
         let tx = tx.clone();
         games.spawn(async move {
-            let result = guarded(seed, play(seed, &mut Story::default())).await;
+            let result = guarded(seed, play(seed, &mut Story::default(), None)).await;
             let _ = tx.send(result).await;
         });
     }
@@ -76,7 +78,7 @@ async fn guarded(seed: u64, game: impl Future<Output = rules::Check>) -> Finding
     Finding::BrokenRule(BrokenRule { seed, rule, detail })
 }
 
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq)]
 struct Story {
     lines: Vec<String>,
     recent: VecDeque<String>,
@@ -93,6 +95,7 @@ impl Story {
         self.recent
             .push_back(format!("{:.3}s  {action}", self.now.as_secs_f32()));
     }
+
     fn resize(&mut self, w: u16, h: u16) {
         self.current = (w, h);
         if !self.sizes.contains(&(w, h)) {
@@ -100,39 +103,72 @@ impl Story {
         }
         self.remember(format_args!("Terminal {w}x{h}"));
     }
+
+    fn events(&mut self, events: &[GameEvent], board: &BoardSnapshot, difficulty: Difficulty) {
+        use std::fmt::Write;
+        for event in events {
+            if let Some(line) = self.recent.back_mut() {
+                write!(line, " · {event:?}").unwrap();
+            }
+            let result = match event {
+                GameEvent::LevelStarted { level } => {
+                    self.lines
+                        .push(format!("Level {level} on {}", difficulty.name()));
+                    continue;
+                }
+                GameEvent::Won => "Won",
+                GameEvent::Lost => "Lost",
+                GameEvent::LevelCleared => "Cleared",
+                _ => continue,
+            };
+            let noun = if board.escapes == 1 {
+                "escape"
+            } else {
+                "escapes"
+            };
+            self.lines.push(format!(
+                "  {result} with {} points and {} {noun}",
+                board.score, board.escapes
+            ));
+        }
+    }
+
+    fn report(self, seed: u64, result: Finding) -> String {
+        let mut sizes = self
+            .sizes
+            .iter()
+            .take(6)
+            .map(|(w, h)| format!("{w}x{h}"))
+            .collect::<Vec<_>>();
+        if self.sizes.len() > sizes.len() {
+            sizes.push(format!("and {} more", self.sizes.len() - sizes.len()));
+        }
+        let mut lines = vec![format!(
+            "Seed {seed} · Terminal sizes: {}",
+            sizes.join(", ")
+        )];
+        lines.extend(self.lines);
+        if let Finding::BrokenRule(b) = result {
+            let (w, h) = self.current;
+            lines.push(format!("Just before the failure at {w}x{h}:"));
+            lines.extend(self.recent);
+            lines.push(format!(
+                "{:.3}s  {}. {}",
+                self.now.as_secs_f32(),
+                b.rule,
+                b.detail
+            ));
+        } else {
+            lines.push("No broken rules.".into());
+        }
+        lines.join("\n")
+    }
 }
 
 pub async fn replay(seed: u64) -> String {
     let mut story = Story::default();
-    let result = guarded(seed, play(seed, &mut story)).await;
-    let mut sizes = story
-        .sizes
-        .iter()
-        .take(6)
-        .map(|(w, h)| format!("{w}x{h}"))
-        .collect::<Vec<_>>();
-    if story.sizes.len() > sizes.len() {
-        sizes.push(format!("and {} more", story.sizes.len() - sizes.len()));
-    }
-    let mut lines = vec![format!(
-        "Seed {seed} · Terminal sizes: {}",
-        sizes.join(", ")
-    )];
-    lines.extend(story.lines);
-    if let Finding::BrokenRule(b) = result {
-        let (w, h) = story.current;
-        lines.push(format!("Just before the failure at {w}x{h}:"));
-        lines.extend(story.recent);
-        lines.push(format!(
-            "{:.3}s  {}. {}",
-            story.now.as_secs_f32(),
-            b.rule,
-            b.detail
-        ));
-    } else {
-        lines.push("No broken rules.".into());
-    }
-    lines.join("\n")
+    let result = guarded(seed, play(seed, &mut story, None)).await;
+    story.report(seed, result)
 }
 
 fn middle(area: Rect) -> Position {
@@ -169,10 +205,12 @@ fn aim(table: &Table, rng: &mut SmallRng) -> Option<Position> {
         .and_then(|i| layout.holes.get(i).copied().map(middle))
 }
 
+#[derive(Clone, Copy)]
 enum Input {
     Resize(u16, u16),
     Key(KeyCode),
-    Move(Position),
+    Mouse(MouseEventKind, Position),
+    EnterAndClick(Position),
     Click(Position, usize),
     Wait,
 }
@@ -190,6 +228,12 @@ fn input(
         return Input::Resize(w, h);
     }
     if table.overlay().is_some() && rng.random_bool(ENTER_CHANCE) {
+        if rng.random_bool(ENTER_AND_CLICK_CHANCE) {
+            let layout = table.layout();
+            if let Some(first) = layout.holes.first() {
+                return Input::EnterAndClick(middle(*first));
+            }
+        }
         return Input::Key(KeyCode::Enter);
     }
     if rng.random_bool(KEY_CHANCE) {
@@ -210,7 +254,15 @@ fn input(
         )
     });
     if rng.random_bool(MOVE_CHANCE) {
-        Input::Move(at)
+        Input::Mouse(MouseEventKind::Moved, at)
+    } else if rng.random_bool(OTHER_MOUSE_CHANCE) {
+        let kind = match rng.random_range(0..4) {
+            0 => MouseEventKind::Down(MouseButton::Right),
+            1 => MouseEventKind::Drag(MouseButton::Left),
+            2 => MouseEventKind::ScrollUp,
+            _ => MouseEventKind::ScrollDown,
+        };
+        Input::Mouse(kind, at)
     } else if rng.random_bool(BURST_CHANCE) {
         Input::Click(at, rng.random_range(2..=5))
     } else {
@@ -218,17 +270,7 @@ fn input(
     }
 }
 
-fn check_running(table: &Table) -> rules::Check {
-    if table.has_quit() {
-        return Err((
-            "Only the quit key stops the game",
-            format!("Unexpected shutdown at {:?}", table.elapsed()),
-        ));
-    }
-    Ok(())
-}
-
-async fn play(seed: u64, story: &mut Story) -> rules::Check {
+async fn play(seed: u64, story: &mut Story, stop: Option<Duration>) -> rules::Check {
     let mut rng = SmallRng::seed_from_u64(seed);
     let mut games = if rng.random_bool(RESTART_CHANCE) {
         2
@@ -243,69 +285,48 @@ async fn play(seed: u64, story: &mut Story) -> rules::Check {
     let mut table = Table::new(seed, w, h).await;
     let mut rules = rules::Rules::default();
     let mut events = vec![];
-    let mut enter = false;
-    let mut expected = vec![];
+    let mut expected = rules::Expected::default();
     loop {
         story.now = table.elapsed();
-        check_running(&table)?;
-        let card = table.overlay();
-        let board = table.board();
-        for event in &events {
-            story.remember(format_args!("{event:?}"));
+        let checked = rules.after_tick(&table, &events, &expected, screen);
+        story.events(&events, table.board(), rules.difficulty);
+        checked?;
+        if events
+            .iter()
+            .any(|e| matches!(e, GameEvent::Won | GameEvent::Lost))
+        {
+            games -= 1;
         }
-        rules.check(&events, board, card, story.now, enter, &expected)?;
-        rules::check_draw(board, table.moles(), &table.layout(), card, screen)?;
-        for event in &events {
-            match event {
-                GameEvent::LevelStarted { level } => story
-                    .lines
-                    .push(format!("Level {level} on {}", rules.difficulty.name())),
-                GameEvent::LevelCleared | GameEvent::Won | GameEvent::Lost => {
-                    let result = match event {
-                        GameEvent::Won => "Won",
-                        GameEvent::Lost => "Lost",
-                        _ => "Cleared",
-                    };
-                    let noun = if board.escapes == 1 {
-                        "escape"
-                    } else {
-                        "escapes"
-                    };
-                    story.lines.push(format!(
-                        "  {result} with {} points and {} {noun}",
-                        board.score, board.escapes
-                    ));
-                    if !matches!(event, GameEvent::LevelCleared) {
-                        games -= 1;
-                        if games == 0 {
-                            return Ok(());
-                        }
-                    }
-                }
-                _ => {}
-            }
+        if games == 0 || stop.is_some_and(|end| story.now >= end) {
+            return Ok(());
         }
-
-        expected.clear();
-        enter = false;
-        match input(&table, &mut rng, screen, aim_chance, resize_chance) {
+        let action = input(&table, &mut rng, screen, aim_chance, resize_chance);
+        expected = rules.expect(&table, action);
+        match action {
             Input::Resize(w, h) => {
                 screen = Rect::new(0, 0, w, h);
                 story.resize(w, h);
                 table.resize(w, h);
             }
             Input::Key(key) => {
-                enter = key == KeyCode::Enter;
                 story.remember(format_args!("Key {key:?}"));
                 table.press(key);
             }
-            Input::Move(at) => {
-                story.remember(format_args!("Move to {},{}", at.x, at.y));
-                table.move_mouse(at);
+            Input::EnterAndClick(at) => {
+                story.remember(format_args!("Enter then click {},{}", at.x, at.y));
+                table.press(KeyCode::Enter);
+                table.click(at);
+            }
+            Input::Mouse(kind, at) => {
+                story.remember(format_args!("{kind:?} at {},{}", at.x, at.y));
+                if kind == MouseEventKind::Moved {
+                    table.move_mouse(at)
+                } else {
+                    table.mouse(kind, at)
+                }
             }
             Input::Click(at, count) => {
                 story.remember(format_args!("Click {},{} ×{count}", at.x, at.y));
-                expected = rules::expected_clicks(&table, at, count, &rules.config);
                 for _ in 0..count {
                     table.click(at);
                 }

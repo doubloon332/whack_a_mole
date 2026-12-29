@@ -14,3 +14,7 @@ tokio-tungstenite = "0.29.0"
 tracing = "0.1.44"
 tracing-appender = "0.2.5"
 tracing-subscriber = "0.3.23"
+
+# stop at a size or score that goes below zero, rather than carry on with a huge number
+[profile.release]
+overflow-checks = true
