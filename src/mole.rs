@@ -6,7 +6,8 @@ use crate::animation::{
 use crate::config::{GameConfig, MoleTimings};
 use crate::message_format::MoleLook;
 
-use rand::random_range;
+use rand::rngs::SmallRng;
+use rand::{RngExt, SeedableRng};
 
 use std::time::Instant;
 
@@ -42,6 +43,7 @@ pub struct Mole {
     pub look: MoleLook,
     pub pos_x: u32,
     pub pos_y: u32,
+    pub rng: SmallRng, // decides how long it stays up & down
 }
 
 // what happened to a mole during an update
@@ -51,19 +53,17 @@ pub struct MoleUpdate {
 }
 
 impl Mole {
-    pub fn new(config: &GameConfig) -> Self {
-        Self::new_at(config, Instant::now())
-    }
-
-    fn new_at(config: &GameConfig, now: Instant) -> Self {
+    // the generator is only used to seed the mole's own
+    pub fn new(config: &GameConfig, now: Instant, rng: &mut SmallRng) -> Self {
         let timings = config.mole_timings.clone();
+        let mut rng = SmallRng::from_rng(rng);
         Self {
             name: String::from(MOLE_DEFAULT_NAME),
             hp: config.mole_hp,
             hole_index: 0,
             stage: MoleStage::Down,
             stage_started_at: now,
-            stage_ends_at: now + random_range(timings.down.clone()),
+            stage_ends_at: now + rng.random_range(timings.down.clone()),
             timings,
             height: 0.0,
             last_hit_at: None,
@@ -74,6 +74,7 @@ impl Mole {
             look: MoleLook::Unhurt,
             pos_x: MOLE_DEFAULT_STARTING_POS_X,
             pos_y: MOLE_DEFAULT_STARTING_POS_Y,
+            rng,
         }
     }
 
@@ -102,7 +103,7 @@ impl Mole {
             // the old one's may still be in the air
             saucepan_lost_at: self.saucepan_lost_at,
             flying_saucepan: self.flying_saucepan,
-            ..Self::new_at(config, now)
+            ..Self::new(config, now, &mut self.rng)
         };
     }
 
@@ -142,10 +143,14 @@ impl Mole {
     fn start_next_stage(&mut self) {
         let (stage, duration) = match self.stage {
             MoleStage::Down => (MoleStage::Rising, self.timings.rise),
-            MoleStage::Rising => (MoleStage::Up, random_range(self.timings.up.clone())),
+            MoleStage::Rising => {
+                let duration = self.rng.random_range(self.timings.up.clone());
+                (MoleStage::Up, duration)
+            }
             MoleStage::Up => (MoleStage::Sinking, self.timings.sink),
             MoleStage::Sinking | MoleStage::Whacked => {
-                (MoleStage::Down, random_range(self.timings.down.clone()))
+                let duration = self.rng.random_range(self.timings.down.clone());
+                (MoleStage::Down, duration)
             }
         };
         self.stage = stage;
@@ -191,7 +196,11 @@ mod tests {
     const TINY_TIME: Duration = Duration::from_millis(1);
 
     fn new_mole() -> Mole {
-        Mole::new(&GameConfig::default())
+        mole_with(&GameConfig::default())
+    }
+
+    fn mole_with(config: &GameConfig) -> Mole {
+        Mole::new(config, Instant::now(), &mut rand::make_rng())
     }
 
     #[test]
@@ -201,7 +210,7 @@ mod tests {
             ..GameConfig::default()
         };
 
-        assert_eq!(Mole::new(&config).hp, 7);
+        assert_eq!(mole_with(&config).hp, 7);
     }
 
     #[test]
@@ -220,7 +229,7 @@ mod tests {
     #[test]
     fn repeats_the_four_stages_with_the_configured_times() {
         let millis = Duration::from_millis;
-        let mut mole = Mole::new(&GameConfig {
+        let mut mole = mole_with(&GameConfig {
             mole_timings: MoleTimings {
                 down: millis(10)..=millis(20),
                 rise: millis(30),
@@ -336,7 +345,7 @@ mod tests {
     fn mole_in_saucepan() -> (Mole, Instant) {
         let mut mole = Mole {
             stage: MoleStage::Rising,
-            ..Mole::new(&GameConfig::for_level(Difficulty::Hard, 1))
+            ..mole_with(&GameConfig::for_level(Difficulty::Hard, 1))
         };
         let now = mole.stage_ends_at;
         mole.update(now);

@@ -11,6 +11,7 @@ mod journal;
 mod message_format;
 mod mole;
 mod overlay_display;
+mod playtest;
 mod renderer;
 mod scenery;
 mod thoughts;
@@ -26,7 +27,9 @@ use tracing_subscriber::prelude::*;
 
 use chrono::Local;
 
+use std::env;
 use std::io;
+use std::time::Instant;
 
 use game::Game;
 use journal::Journal;
@@ -42,6 +45,12 @@ const LOG_FILENAME: &str = "mole_trace.log";
 #[tokio::main]
 // return type is an Error sink that can accept almost all errors from deeper in the code
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // bots need neither a terminal nor a log
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "playtest") {
+        return playtest::run(args.get(1).map(String::as_str)).await;
+    }
+
     // set up tracing
     // for sending traces to the debug panel
     let (trace_debug_tx, trace_debug_rx) = mpsc::unbounded_channel();
@@ -79,8 +88,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let journal = Journal::new(event_rx, game_tx.clone());
-    let mut game = Game::new(game_tx, event_tx, layout_rx, shutdown_tx);
-    game.init();
+    let now = Instant::now();
+    let rng = rand::make_rng();
+    let mut game = Game::new(game_tx, event_tx, layout_rx, shutdown_tx, now, rng);
+    game.init(now);
     tracing::info!(
         "Initialized game with {} moles and {} holes",
         game.num_moles,
