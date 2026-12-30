@@ -130,7 +130,7 @@ fn balance_line(player: Player, difficulty: Difficulty, games: &[&GameResult]) -
                 return format!("{:>6}", "-");
             }
             let average = f64::from(escapes.iter().copied().sum::<u32>()) / escapes.len() as f64;
-            format!("{average:>6.0}")
+            format!("{average:>6.1}")
         })
         .collect();
     format!(
@@ -188,8 +188,11 @@ mod tests {
             words.collect::<Vec<_>>().join(" ")
         };
         // average escapes only count the games that got as far as that level
-        assert_eq!(line("Beginner"), "Beginner Hard 25% level 2 20 37 20 30 40");
-        assert_eq!(line("Expert"), "Expert Hard 100% - 0 0 0 0 1");
+        assert_eq!(
+            line("Beginner"),
+            "Beginner Hard 25% level 2 20.0 36.7 20.0 30.0 40.0"
+        );
+        assert_eq!(line("Expert"), "Expert Hard 100% - 0.0 0.0 0.0 0.0 1.0");
     }
 
     #[tokio::test]

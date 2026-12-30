@@ -47,6 +47,7 @@ const MAX_TEXT_ENTRIES: usize = 500;
 const LEVEL_COLOR: Color = Color::LightCyan;
 const HIT_COLOR: Color = Color::Indexed(208); // orange
 const WHACKED_COLOR: Color = Color::LightGreen;
+const ESCAPED_COLOR: Color = Color::Indexed(196); // red, but not the same one as losing
 const WON_COLOR: Color = Color::LightMagenta;
 const LOST_COLOR: Color = Color::LightRed;
 const THOUGHT_COLOR: Color = Color::Yellow;
@@ -551,6 +552,7 @@ fn entry_lines(entry: &TextEntry, width: usize) -> Vec<Line<'static>> {
         TextStyle::Level => ("", Style::default().fg(LEVEL_COLOR).bold()),
         TextStyle::Hit => ("", Style::default().fg(HIT_COLOR)),
         TextStyle::Whacked => ("", Style::default().fg(WHACKED_COLOR)),
+        TextStyle::Escaped => ("", Style::default().fg(ESCAPED_COLOR)),
         TextStyle::Won => ("", Style::default().fg(WON_COLOR).bold()),
         TextStyle::Lost => ("", Style::default().fg(LOST_COLOR).bold()),
         TextStyle::Thought => (THOUGHT_INDENT, Style::default().fg(THOUGHT_COLOR).italic()),
@@ -946,6 +948,7 @@ mod tests {
             TextStyle::Level,
             TextStyle::Hit,
             TextStyle::Whacked,
+            TextStyle::Escaped,
             TextStyle::Won,
             TextStyle::Lost,
             TextStyle::Thought,

@@ -70,7 +70,7 @@ fn draw_moles(buf: &mut Buffer, area: Rect, moles: &[(f32, MoleLook)]) -> Vec<Re
             pos_y: 0,
             mole_height,
             mole_look,
-            flying_saucepan: None,
+            ..HoleSnapshot::default()
         })
         .collect();
     let snapshot = BoardSnapshot {

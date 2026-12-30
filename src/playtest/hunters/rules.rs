@@ -65,6 +65,7 @@ struct Occupant {
     hp: u32,
     stage: MoleStage,
     since: Duration,
+    pop_ups: u32, // so far
 }
 
 impl Occupant {
@@ -74,7 +75,15 @@ impl Occupant {
             hp: config.mole_hp,
             stage: m.stage,
             since: now,
+            pop_ups: 0,
         }
+    }
+
+    // whether it has just gone down for the last time
+    fn has_left(&self, m: &Mole, config: &GameConfig) -> bool {
+        self.stage == MoleStage::Sinking
+            && m.stage == MoleStage::Down
+            && self.pop_ups == config.pop_ups_per_mole
     }
 
     fn check(&mut self, m: &Mole, config: &GameConfig, now: Duration) -> Check {
@@ -91,6 +100,14 @@ impl Occupant {
         if self.stage != m.stage {
             self.stage = m.stage;
             self.since = now;
+            self.pop_ups += u32::from(m.stage == MoleStage::Rising);
+        }
+        let is_leaving = self.pop_ups == config.pop_ups_per_mole;
+        if m.leaving.is_some() != is_leaving {
+            return Err((
+                "Moles are packed for their last pop-up and no other",
+                format!("{} on pop-up {}, {:?}", m.name, self.pop_ups, m.leaving),
+            ));
         }
         let timings = &config.mole_timings;
         let limit = match self.stage {
@@ -224,30 +241,33 @@ impl Rules {
             MoleEscaped { name } => Some(name),
             _ => None,
         });
-        // The journal reports sinks in the same order as the game's mole list.
+        // The journal reports escapes in the same order as the game's mole list.
         for (old, m) in self.occupants.iter_mut().zip(moles) {
-            if old.hp == 0 {
-                *old = Occupant::new(m, &self.config, now);
-            } else if old.name != m.name {
-                return Err((
-                    "Only a whacked mole gets replaced",
-                    format!("{} became {}", old.name, m.name),
-                ));
-            }
-            if old.stage == MoleStage::Sinking && m.stage == MoleStage::Down {
+            let has_escaped = old.hp > 0 && old.has_left(m, &self.config);
+            if has_escaped {
                 let reported = escapes.next();
                 if reported != Some(&old.name) {
                     return Err((
-                        "Each sinking mole escapes once",
+                        "A mole escapes once, after its last pop-up",
                         format!("Expected {}, reported {reported:?}", old.name),
                     ));
                 }
+            }
+            let is_replaced = has_escaped || old.hp == 0;
+            if is_replaced == (old.name == m.name) {
+                return Err((
+                    "Only whacked and escaped moles get replaced",
+                    format!("{} became {}", old.name, m.name),
+                ));
+            }
+            if is_replaced {
+                *old = Occupant::new(m, &self.config, now);
             }
             old.check(m, &self.config, now)?;
         }
         if let Some(name) = escapes.next() {
             return Err((
-                "Each sinking mole escapes once",
+                "A mole escapes once, after its last pop-up",
                 format!("Unexpected escape by {name}"),
             ));
         }
@@ -529,6 +549,7 @@ pub(super) fn check_board_and_layout(
         if h.mole_height != m.height
             || (m.height > 0.0 && h.mole_look != m.look)
             || h.flying_saucepan != m.flying_saucepan
+            || h.leaving != m.leaving
         {
             return Err((
                 "The board shows the right mole",
