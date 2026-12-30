@@ -123,6 +123,12 @@ pub fn thought_gap() -> Duration {
     random_range(THOUGHT_GAP)
 }
 
+// how unhinged one of his thoughts is
+pub fn rating(thought: &str) -> Option<u8> {
+    let (rating, _) = THOUGHTS.iter().find(|(_, words)| *words == thought)?;
+    Some(*rating)
+}
+
 // picks thoughts to suit how far gone he is, remembering which he's already had
 #[derive(Debug, Default)]
 pub struct Thoughts {
@@ -160,11 +166,6 @@ mod tests {
 
     const MINUTE: Duration = Duration::from_secs(60);
 
-    fn rating(thought: &str) -> f32 {
-        let (rating, _) = THOUGHTS.iter().find(|(_, t)| *t == thought).unwrap();
-        f32::from(*rating)
-    }
-
     #[test]
     fn he_gets_worse_with_every_level_and_by_the_time_setting() {
         let start = decline(1, Duration::ZERO);
@@ -186,7 +187,7 @@ mod tests {
             let decline = decline(level, Duration::ZERO);
             let mut thoughts = Thoughts::default();
             for _ in 0..100 {
-                let rating = rating(thoughts.next(decline).unwrap());
+                let rating = f32::from(rating(thoughts.next(decline).unwrap()).unwrap());
                 assert!(rating <= decline, "rated {rating} at {decline}");
                 assert!(
                     rating >= decline - MILDER_THOUGHTS,

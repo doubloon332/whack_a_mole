@@ -9,7 +9,7 @@ use crate::message_format::MoleLook;
 use rand::rngs::SmallRng;
 use rand::{RngExt, SeedableRng};
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const MOLE_DEFAULT_NAME: &str = "Ed";
 const MOLE_DEFAULT_STARTING_POS_X: u32 = 0;
@@ -36,6 +36,7 @@ pub struct Mole {
     pub stage_ends_at: Instant,
     pub height: f32, // how far out of the hole the mole is, 0.0 (hidden) to 1.0 (fully up)
     pub last_hit_at: Option<Instant>,
+    pub was_hit_this_time: bool, // since it last started to rise; only for the Debug panel
     pub is_injured: bool,
     pub has_saucepan: bool, // on its head
     pub saucepan_lost_at: Option<Instant>,
@@ -67,6 +68,7 @@ impl Mole {
             timings,
             height: 0.0,
             last_hit_at: None,
+            was_hit_this_time: false,
             is_injured: false,
             has_saucepan: config.has_saucepans,
             saucepan_lost_at: None,
@@ -82,6 +84,7 @@ impl Mole {
     pub fn hit(&mut self, damage: u32, now: Instant) {
         self.hp = self.hp.saturating_sub(damage);
         self.last_hit_at = Some(now);
+        self.was_hit_this_time = true;
         if self.has_saucepan {
             self.has_saucepan = false;
             self.saucepan_lost_at = Some(now);
@@ -153,9 +156,33 @@ impl Mole {
                 (MoleStage::Down, duration)
             }
         };
+        self.trace_next_stage(stage, duration);
+        if stage == MoleStage::Rising {
+            self.was_hit_this_time = false;
+        }
         self.stage = stage;
         self.stage_started_at = self.stage_ends_at;
         self.stage_ends_at += duration;
+    }
+
+    // The Debug panel only hears of a mole that's stayed up for as long as it dared, as every stage of
+    // every mole would drown out the rest. The log file has them all.
+    fn trace_next_stage(&self, next: MoleStage, duration: Duration) {
+        tracing::debug!(
+            mole = %self.name,
+            from = ?self.stage,
+            to = ?next,
+            for_s = duration.as_secs_f64(),
+        );
+        if next == MoleStage::Sinking {
+            tracing::info!(
+                mole = %self.name,
+                from = ?self.stage,
+                to = ?next,
+                up_for_s = (self.stage_ends_at - self.stage_started_at).as_secs_f64(),
+                untouched = !self.was_hit_this_time,
+            );
+        }
     }
 
     fn height_at(&self, now: Instant) -> f32 {
@@ -187,8 +214,8 @@ impl Mole {
 mod tests {
     use super::*;
     use crate::config::Difficulty;
+    use crate::tracing_layer::testing::Listener;
     use std::collections::HashSet;
-    use std::time::Duration;
 
     // enough random schedules to catch one that's out of range
     const SAMPLES: usize = 1000;
@@ -455,6 +482,62 @@ mod tests {
 
         assert_eq!((mole.stage, mole.height), (MoleStage::Up, 1.0));
         assert_eq!(mole.stage_started_at, fully_up_at);
+    }
+
+    #[test]
+    fn only_a_mole_on_its_way_back_down_is_worth_a_line_in_the_panel() {
+        let millis = Duration::from_millis;
+        let mut mole = mole_after(MoleStage::Down);
+        mole.name = "Diana".into();
+        mole.timings.up = millis(2100)..=millis(2100);
+        let mut listener = Listener::new();
+
+        // the second time round it's hit, and the third time that no longer counts
+        for expected in ["untouched", "hit but not whacked", "untouched"] {
+            mole.update(mole.stage_ends_at);
+            assert_eq!((mole.stage, listener.lines().len()), (MoleStage::Up, 0));
+            if expected != "untouched" {
+                mole.hit(50, mole.stage_started_at);
+            }
+            mole.update(mole.stage_ends_at);
+            assert_eq!(
+                listener.lines(),
+                [format!("MOLE Diana Up → Sinking, up for 2.1s, {expected}")]
+            );
+            mole.update(mole.stage_ends_at);
+            mole.update(mole.stage_ends_at);
+            assert_eq!((mole.stage, listener.lines().len()), (MoleStage::Rising, 0));
+        }
+    }
+
+    #[test]
+    fn a_hit_only_counts_for_the_stay_it_happened_in_however_late_the_update() {
+        let second = Duration::from_secs(1);
+        let mut mole = mole_after(MoleStage::Rising);
+        mole.name = "Diana".into();
+        mole.stage_ends_at = mole.stage_started_at + second;
+        mole.timings = MoleTimings {
+            down: second..=second,
+            rise: second,
+            up: second..=second,
+            sink: second,
+        };
+        // The Game was stuck, so by now it's due to be up for the second time. The player still saw it
+        // up for the first, so that's when it was hit.
+        let next_stay = mole.stage_started_at + second * 4;
+        mole.hit(50, next_stay + second / 2);
+        let mut listener = Listener::new();
+
+        mole.update(next_stay + second * 6);
+
+        assert_eq!(
+            listener.lines(),
+            [
+                "MOLE Diana Up → Sinking, up for 1.0s, hit but not whacked",
+                "MOLE Diana Up → Sinking, up for 1.0s, untouched",
+                "MOLE Diana Up → Sinking, up for 1.0s, untouched",
+            ]
+        );
     }
 
     // a mole that has just finished a stage

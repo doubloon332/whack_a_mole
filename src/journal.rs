@@ -4,7 +4,7 @@
 use crate::message_format::{
     GameEvent, PanelKind, PanelOps, PanelUpdate, RenderMessage, TextEntry, TextPanelOp, TextStyle,
 };
-use crate::thoughts::{Thoughts, decline, thought_gap};
+use crate::thoughts::{Thoughts, decline, rating, thought_gap};
 
 use tokio::sync::mpsc;
 use tokio::time::sleep_until;
@@ -74,7 +74,7 @@ impl Journal {
                 // A queued restart cancels even a song line due on this tick.
                 biased;
                 event = self.event_rx.recv() => match event {
-                    Some(event) => self.write_up(&event, Instant::now()),
+                    Some(event) => self.receive(&event, Instant::now()),
                     None => return,
                 },
                 // the time is worked out even when there's no thought to wait for
@@ -92,6 +92,25 @@ impl Journal {
         }
     }
 
+    fn receive(&mut self, event: &GameEvent, now: Instant) -> Vec<TextPanelOp> {
+        let ops = self.write_up(event, now);
+        self.trace_event(event, ops.len(), now);
+        ops
+    }
+
+    // what run() would have done by now, for tests that keep their own time
+    #[cfg(test)]
+    pub async fn catch_up(&mut self, now: Instant) {
+        let mut ops = vec![];
+        while let Ok(event) = self.event_rx.try_recv() {
+            ops.extend(self.receive(&event, now));
+        }
+        ops.extend(self.think(now).map(TextPanelOp::Append));
+        for op in ops {
+            self.send(op).await.unwrap();
+        }
+    }
+
     async fn send(&self, op: TextPanelOp) -> Result<(), mpsc::error::SendError<RenderMessage>> {
         self.render_tx
             .send(RenderMessage::Panel(PanelUpdate {
@@ -99,6 +118,55 @@ impl Journal {
                 op: PanelOps::Text(op),
             }))
             .await
+    }
+
+    // Say what arrived, how many more are queuing behind it, and what he'll do next. Hits, misses and
+    // escapes come too often for the Debug panel, so they're only in the log file.
+    fn trace_event(&self, event: &GameEvent, lines: usize, now: Instant) {
+        let waiting = self.event_rx.len();
+        let name = match event {
+            GameEvent::MoleHit { .. } | GameEvent::Missed | GameEvent::MoleEscaped { .. } => {
+                tracing::debug!(?event, state = "received", waiting, lines);
+                return;
+            }
+            GameEvent::LevelStarted { .. } => "LevelStarted",
+            GameEvent::MoleWhacked { .. } => "MoleWhacked",
+            GameEvent::LevelCleared => "LevelCleared",
+            GameEvent::Won => "Won",
+            GameEvent::Lost => "Lost",
+        };
+        tracing::info!(event = name, state = "received", waiting, lines);
+
+        match event {
+            GameEvent::LevelStarted { .. } => tracing::info!(
+                next_thought_in_s = self.seconds_to_next(now),
+                decline = self.decline(now),
+            ),
+            GameEvent::LevelCleared => tracing::info!(
+                wait_left_s = self.wait_left.map(|wait| wait.as_secs_f64()),
+                "Thoughts paused until the next level"
+            ),
+            GameEvent::Won | GameEvent::Lost => self.trace_song(now),
+            _ => {}
+        }
+    }
+
+    // how much of the winning song is left, or that there's nothing more to come
+    fn trace_song(&self, now: Instant) {
+        if self.next_thought_at.is_some() {
+            tracing::info!(
+                lines_left = self.song.len(),
+                next_in_s = self.seconds_to_next(now),
+                "Singing"
+            );
+        } else {
+            tracing::info!("No more thoughts until the next game");
+        }
+    }
+
+    fn seconds_to_next(&self, now: Instant) -> Option<f64> {
+        self.next_thought_at
+            .map(|due| due.saturating_duration_since(now).as_secs_f64())
     }
 
     // what to write about an event, which can also start or stop his thoughts
@@ -164,12 +232,19 @@ impl Journal {
         if let Some((&line, rest)) = self.song.split_first() {
             self.song = rest;
             self.next_thought_at = (!rest.is_empty()).then_some(now + SONG_LINE_GAP);
+            self.trace_song(now);
             return Some(TextEntry::thought(line));
         }
         self.next_thought_at = Some(now + thought_gap());
-        self.thoughts
-            .next(self.decline(now))
-            .map(TextEntry::thought)
+        let decline = self.decline(now);
+        let thought = self.thoughts.next(decline)?;
+        tracing::info!(
+            rated = rating(thought),
+            decline,
+            next_in_s = self.seconds_to_next(now),
+            "Picked a thought"
+        );
+        Some(TextEntry::thought(thought))
     }
 
     // how far gone he is right now
@@ -203,6 +278,7 @@ fn describe_hit(name: &str, damage: u32) -> TextEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tracing_layer::testing::Listener;
     use tokio::time::timeout;
 
     // a journal whose channels aren't used
@@ -501,6 +577,85 @@ mod tests {
             assert_eq!(next_entry(&mut render_rx).await.text, expected);
         }
         assert!(render_rx.recv().await.is_none());
+    }
+
+    // what's traced while a journal reads events that are all waiting for it
+    async fn traces_of(events: &[GameEvent]) -> Vec<String> {
+        let (event_tx, event_rx) = mpsc::channel(10);
+        let (render_tx, _render_rx) = mpsc::channel(100);
+        for event in events {
+            event_tx.send(event.clone()).await.unwrap();
+        }
+        drop(event_tx);
+        let mut listener = Listener::new();
+        Journal::new(event_rx, render_tx).run().await;
+        listener.lines()
+    }
+
+    #[tokio::test]
+    async fn messages_are_traced_with_how_many_are_waiting_and_what_he_does_next() {
+        let name = String::from("Pip");
+        let lines = traces_of(&[
+            hit("Pip"),
+            GameEvent::Missed,
+            GameEvent::MoleWhacked { name },
+            GameEvent::Won,
+            GameEvent::Lost,
+        ])
+        .await;
+
+        assert_eq!(
+            lines,
+            [
+                "JOURNAL MoleWhacked received, 2 waiting → 1 line for Renderer",
+                "JOURNAL Won received, 1 waiting → 1 line for Renderer",
+                "JOURNAL Singing, 8 lines left, next in 2.0s",
+                "JOURNAL Lost received, 0 waiting → 2 lines for Renderer",
+                "JOURNAL No more thoughts until the next game",
+            ]
+        );
+
+        let level = GameEvent::LevelStarted { level: 1 };
+        let lines = traces_of(&[level, GameEvent::LevelCleared]).await;
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(
+            lines[1].starts_with("JOURNAL Next thought in "),
+            "{lines:?}"
+        );
+        assert!(lines[1].ends_with("s, decline 2.0"), "{lines:?}");
+        assert_eq!(
+            lines[2],
+            "JOURNAL LevelCleared received, 0 waiting → 0 lines for Renderer"
+        );
+        let paused = "JOURNAL Thoughts paused until the next level, wait left ";
+        assert!(lines[3].starts_with(paused), "{lines:?}");
+    }
+
+    #[test]
+    fn a_thought_is_traced_with_why_it_was_picked() {
+        let now = Instant::now();
+        let mut journal = new_journal();
+        journal.write_up(&GameEvent::LevelStarted { level: 5 }, now);
+        journal.next_thought_at = Some(now);
+        let mut listener = Listener::new();
+
+        let thought = journal.think(now).unwrap();
+
+        let lines = listener.lines();
+        assert_eq!(lines.len(), 1);
+        let rating = rating(&thought.text).unwrap();
+        let start = format!("JOURNAL Picked a thought, rated {rating}, decline 10.0, next in ");
+        assert!(lines[0].starts_with(&start), "{lines:?}");
+
+        journal.write_up(&GameEvent::Won, now);
+        listener.lines();
+        for _ in WINNING_SONG {
+            journal.think(journal.next_thought_at.unwrap());
+        }
+        let lines = listener.lines();
+        assert_eq!(lines[0], "JOURNAL Singing, 7 lines left, next in 2.0s");
+        assert_eq!(lines[6], "JOURNAL Singing, 1 line left, next in 2.0s");
+        assert_eq!(lines[7], "JOURNAL No more thoughts until the next game");
     }
 
     #[tokio::test]
