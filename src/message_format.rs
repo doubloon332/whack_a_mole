@@ -204,7 +204,7 @@ pub struct HoleSnapshot {
     pub mole_height: f32, // 0.0 (hidden) to 1.0 (fully up)
     pub mole_look: MoleLook,
     pub flying_saucepan: Option<u32>, // the frame of its flight, if one's been knocked off here
-    pub leaving: Option<u32>, // the frame of its flashing outline, if this is the mole's last pop-up
+    pub leaving: Option<u32>, // the frame of its flashing eyes & suitcase, if it's on its last pop-up
 }
 
 // how a mole is taking it

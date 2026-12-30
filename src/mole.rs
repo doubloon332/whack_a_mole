@@ -1,7 +1,7 @@
 // Mole - defines the moles that get hit with Whacker
 
 use crate::animation::{
-    ALERT_FRAME, SAUCEPAN_FRAME, SAUCEPAN_FRAMES, STUNNED_PART, WHACKED_FRAME, WHACKED_FRAMES,
+    LEAVING_FRAME, SAUCEPAN_FRAME, SAUCEPAN_FRAMES, STUNNED_PART, WHACKED_FRAME, WHACKED_FRAMES,
     WINCE, frame_at,
 };
 use crate::config::{GameConfig, MoleTimings};
@@ -37,7 +37,7 @@ pub struct Mole {
     pub stage_ends_at: Instant,
     pub pop_ups_left: u32, // after any it's in the middle of; it escapes at the end of the last one
     pub rose_at: Instant,  // when it last started to
-    pub leaving: Option<u32>, // the frame of its flashing outline, during its last pop-up
+    pub leaving: Option<u32>, // the frame of its flashing eyes & suitcase, during its last pop-up
     pub height: f32,       // how far out of the hole the mole is, 0.0 (hidden) to 1.0 (fully up)
     pub last_hit_at: Option<Instant>,
     pub was_hit_this_time: bool, // since it last started to rise; only for the Debug panel
@@ -53,7 +53,7 @@ pub struct Mole {
 
 // what happened to a mole during an update
 pub struct MoleUpdate {
-    pub looks_changed: bool, // its height, reaction to a hit, flashing outline or flying saucepan
+    pub looks_changed: bool, // its height, reaction to a hit, flashing suitcase or flying saucepan
     pub escaped: bool,       // it's gone for good, and stays as it is until it's replaced
 }
 
@@ -145,7 +145,7 @@ impl Mole {
         self.height = self.height_at(now);
         self.look = self.look_at(now);
         self.leaving = (self.pop_ups_left == 0)
-            .then(|| frame_at(now.saturating_duration_since(self.rose_at), ALERT_FRAME));
+            .then(|| frame_at(now.saturating_duration_since(self.rose_at), LEAVING_FRAME));
         let saucepan_moved = self.update_saucepan(now);
         MoleUpdate {
             looks_changed: saucepan_moved
@@ -524,7 +524,7 @@ mod tests {
         let rose_at = mole.stage_ends_at;
 
         for frame in 0.. {
-            let now = rose_at + ALERT_FRAME * frame;
+            let now = rose_at + LEAVING_FRAME * frame;
             if mole.stage == MoleStage::Sinking && now >= mole.stage_ends_at {
                 break;
             }
