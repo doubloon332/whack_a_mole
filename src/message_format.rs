@@ -24,6 +24,7 @@ pub enum GameEvent {
     MoleWhacked {
         name: String,
     },
+    // it ran out of pop-ups, and another has moved in; just going back down isn't an escape
     MoleEscaped {
         name: String,
     },
@@ -175,6 +176,7 @@ pub enum TextStyle {
     Level,
     Hit,
     Whacked,
+    Escaped,
     Won,
     Lost,
     Thought, // the gardener's own thoughts, set apart from what's happening in the game

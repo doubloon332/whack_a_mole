@@ -37,8 +37,11 @@ const HARD_MOLE_HP: u32 = 150;
 const WHACKER_DAMAGE: u32 = 50;
 // More points per whack raises the score without changing difficulty.
 const POINTS_PER_WHACK: u32 = 100;
-// Lower the escape limit to lose sooner. This is still a first guess.
-const MAX_ESCAPES: u32 = 50;
+// A mole escapes if it goes back down this many times without being whacked. Its damage lasts, so
+// lower this to give less time to finish each mole off.
+const POP_UPS_PER_MOLE: u32 = 3;
+// The escape that reaches this limit loses the game. Each level starts again from none.
+const MAX_ESCAPES: u32 = 3;
 
 // Play-tested stage lengths at hardness zero, in milliseconds.
 // Shorter waits underground bring moles back faster.
@@ -114,6 +117,7 @@ pub struct GameConfig {
     pub has_saucepans: bool, // on the moles' heads, until the first hit
     pub whacker_damage: u32, // taken off a mole's HP by each hit
     pub points_per_whack: u32,
+    pub pop_ups_per_mole: u32, // before it escapes
     pub max_escapes: u32,
     pub whacks_to_clear: u32,
     pub mole_timings: MoleTimings,
@@ -148,6 +152,7 @@ impl GameConfig {
             has_saucepans,
             whacker_damage: WHACKER_DAMAGE,
             points_per_whack: POINTS_PER_WHACK,
+            pop_ups_per_mole: POP_UPS_PER_MOLE,
             max_escapes: MAX_ESCAPES,
             whacks_to_clear: BASE_WHACKS + WHACKS_PER_LEVEL * level,
             mole_timings: MoleTimings::for_hardness(hardness, time_stretch),
@@ -209,6 +214,7 @@ mod tests {
                 assert_eq!(timings.rise, scaled(400));
                 assert_eq!(timings.up, scaled(1500)..=scaled(3000));
                 assert_eq!(timings.sink, scaled(400));
+                assert_eq!(config.pop_ups_per_mole, 3);
                 assert_eq!(
                     (
                         config.mole_hp,
@@ -216,7 +222,7 @@ mod tests {
                         config.points_per_whack,
                         config.max_escapes
                     ),
-                    (hp, 50, 100, 50)
+                    (hp, 50, 100, 3)
                 );
             }
         }

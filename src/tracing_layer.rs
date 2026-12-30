@@ -177,8 +177,8 @@ fn phrase(field: &str, value: String) -> (&'static str, String) {
         "untouched" => (", ", "hit but not whacked".into()),
         "last_s" => (", ", format!("last {value}s:")),
         "longest_queue" => (", ", format!("queue ≤ {value}")),
-        "draws" | "messages" | "moles" | "holes" | "escapes" | "escapes_allowed" | "to_whack"
-        | "waiting" | "lines_left" => (", ", amount(field, &value)),
+        "draws" | "messages" | "moles" | "holes" | "escapes" | "escapes_allowed"
+        | "escapes_left" | "to_whack" | "waiting" | "lines_left" => (", ", amount(field, &value)),
         _ => (", ", measurement(field, &value)),
     }
 }

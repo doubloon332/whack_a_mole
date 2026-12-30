@@ -85,32 +85,48 @@ async fn health_armour_and_stage_length_come_from_the_level() {
     moles[0].has_saucepan = false;
     assert!(rules.clone().check_moles(&moles, &[], now).is_err());
     moles[0] = table.moles()[0].clone();
-    assert!(
-        rules
-            .clone()
-            .check_moles(&moles, &[], now + LEVEL_LIMIT)
-            .is_err()
-    );
-    moles[0].stage = crate::mole::MoleStage::Sinking;
-    moles[0].height = 0.01;
-    rules.check_moles(&moles, &[], now + TICK).unwrap();
-    let escaped = MoleEscaped {
-        name: moles[0].name.clone(),
-    };
-    let wrong = MoleEscaped {
-        name: moles[1].name.clone(),
-    };
-    for events in [vec![], vec![wrong], vec![escaped.clone(), escaped.clone()]] {
-        assert!(
-            rules
-                .clone()
-                .check_moles(table.moles(), &events, now + 2 * TICK)
-                .is_err()
-        );
+    assert!(rules.check_moles(&moles, &[], now + LEVEL_LIMIT).is_err());
+}
+
+#[tokio::test]
+async fn a_mole_escapes_once_after_its_last_pop_up_and_is_replaced() {
+    use crate::mole::MoleStage::*;
+    let table = Table::new(1, 80, 24).await;
+    let mut rules = Rules::default();
+    rules.start(Difficulty::Medium, 1);
+    let mut moles = table.moles().to_vec();
+    let mut now = table.elapsed();
+    let escaped = |name: &str| MoleEscaped { name: name.into() };
+    let (old, other) = (moles[0].name.clone(), moles[1].name.clone());
+    rules.check_moles(&moles, &[], now).unwrap();
+
+    let pop_ups = GameConfig::for_level(Difficulty::Medium, 1).pop_ups_per_mole;
+    for left in (0..pop_ups).rev() {
+        for stage in [Rising, Up, Sinking] {
+            now += TICK;
+            moles[0].stage = stage;
+            rules.check_moles(&moles, &[], now).unwrap();
+        }
+        now += TICK;
+        moles[0].stage = Down;
+        if left > 0 {
+            let too_soon = [escaped(&old)];
+            assert!(rules.clone().check_moles(&moles, &too_soon, now).is_err());
+            rules.check_moles(&moles, &[], now).unwrap();
+        }
     }
-    rules
-        .check_moles(table.moles(), &[escaped], now + 2 * TICK)
-        .unwrap();
+
+    let stayed = [escaped(&old)];
+    assert!(rules.clone().check_moles(&moles, &stayed, now).is_err());
+    moles[0].name = "New".into();
+    for events in [
+        vec![],
+        vec![escaped(&other)],
+        vec![escaped(&old), escaped(&old)],
+    ] {
+        assert!(rules.clone().check_moles(&moles, &events, now).is_err());
+    }
+    rules.check_moles(&moles, &[escaped(&old)], now).unwrap();
 }
 
 #[tokio::test]

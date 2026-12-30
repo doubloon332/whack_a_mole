@@ -34,7 +34,8 @@ pub struct Mole {
     pub stage: MoleStage,
     pub stage_started_at: Instant,
     pub stage_ends_at: Instant,
-    pub height: f32, // how far out of the hole the mole is, 0.0 (hidden) to 1.0 (fully up)
+    pub pop_ups_left: u32, // after any it's in the middle of; it escapes at the end of the last one
+    pub height: f32,       // how far out of the hole the mole is, 0.0 (hidden) to 1.0 (fully up)
     pub last_hit_at: Option<Instant>,
     pub was_hit_this_time: bool, // since it last started to rise; only for the Debug panel
     pub is_injured: bool,
@@ -50,7 +51,7 @@ pub struct Mole {
 // what happened to a mole during an update
 pub struct MoleUpdate {
     pub looks_changed: bool, // its height, its reaction to a hit or its flying saucepan
-    pub escapes: u32,
+    pub escaped: bool,       // it's gone for good, and stays as it is until it's replaced
 }
 
 impl Mole {
@@ -66,6 +67,7 @@ impl Mole {
             stage_started_at: now,
             stage_ends_at: now + rng.random_range(timings.down.clone()),
             timings,
+            pop_ups_left: config.pop_ups_per_mole,
             height: 0.0,
             last_hit_at: None,
             was_hit_this_time: false,
@@ -97,26 +99,40 @@ impl Mole {
     // reaction is over; the old mole springs up first, so it can be seen however low it was hit
     pub fn replace_whacked(&mut self, config: &GameConfig, name: String, now: Instant) {
         *self = Self {
-            name,
-            hole_index: self.hole_index,
             stage: MoleStage::Whacked,
             stage_ends_at: now + WHACKED_FRAME * WHACKED_FRAMES,
             height: 1.0,
             look: MoleLook::Whacked { frame: 0 },
+            ..self.next_mole(config, name, now)
+        };
+    }
+
+    // swap an escaped mole for a new one, which has been underground since the old one left
+    pub fn replace_escaped(&mut self, config: &GameConfig, name: String) {
+        *self = self.next_mole(config, name, self.stage_ends_at);
+    }
+
+    // the one that moves into the same hole
+    fn next_mole(&mut self, config: &GameConfig, name: String, now: Instant) -> Self {
+        Self {
+            name,
+            hole_index: self.hole_index,
             // the old one's may still be in the air
             saucepan_lost_at: self.saucepan_lost_at,
             flying_saucepan: self.flying_saucepan,
             ..Self::new(config, now, &mut self.rng)
-        };
+        }
     }
 
-    // move on through any stages that have ended, counting each time the mole got away
+    // move on through any stages that have ended, unless the mole escapes at the end of one
     pub fn update(&mut self, now: Instant) -> MoleUpdate {
         // a late tick can skip whole cycles, even ending at the same height
-        let mut escapes = 0;
         while now >= self.stage_ends_at {
-            if self.stage == MoleStage::Sinking {
-                escapes += 1;
+            if self.stage == MoleStage::Sinking && self.pop_ups_left == 0 {
+                return MoleUpdate {
+                    looks_changed: true,
+                    escaped: true,
+                };
             }
             self.start_next_stage();
         }
@@ -128,7 +144,7 @@ impl Mole {
             looks_changed: saucepan_moved
                 || self.height != old_height
                 || self.height > 0.0 && self.look != old_look,
-            escapes,
+            escaped: false,
         }
     }
 
@@ -159,6 +175,7 @@ impl Mole {
         self.trace_next_stage(stage, duration);
         if stage == MoleStage::Rising {
             self.was_hit_this_time = false;
+            self.pop_ups_left = self.pop_ups_left.saturating_sub(1);
         }
         self.stage = stage;
         self.stage_started_at = self.stage_ends_at;
@@ -263,6 +280,7 @@ mod tests {
                 up: millis(40)..=millis(50),
                 sink: millis(60),
             },
+            pop_ups_per_mole: SAMPLES as u32, // more than it gets round to
             ..GameConfig::default()
         });
         let stages = [
@@ -454,12 +472,63 @@ mod tests {
 
         let update = mole.update(now + whacked_time);
         assert!(update.looks_changed);
-        assert_eq!(update.escapes, 0);
+        assert!(!update.escaped);
         assert_eq!((mole.stage, mole.height), (MoleStage::Down, 0.0));
         assert_eq!(mole.look, MoleLook::Unhurt);
         assert_eq!(mole.stage_started_at, now + whacked_time);
         let down = mole.stage_ends_at - mole.stage_started_at;
         assert!(mole.timings.down.contains(&down));
+    }
+
+    // let a mole that's underground come up & go back down, returning whether it escaped
+    fn pop_up(mole: &mut Mole) -> bool {
+        for stage in [MoleStage::Rising, MoleStage::Up, MoleStage::Sinking] {
+            assert!(!mole.update(mole.stage_ends_at).escaped);
+            assert_eq!(mole.stage, stage);
+        }
+        mole.update(mole.stage_ends_at).escaped
+    }
+
+    #[test]
+    fn escapes_after_its_last_pop_up_unless_it_was_whacked() {
+        for damage in [0, 50] {
+            let config = GameConfig {
+                pop_ups_per_mole: 3,
+                ..GameConfig::default()
+            };
+            let mut mole = mole_with(&config);
+            mole.hit(damage, mole.stage_started_at);
+
+            let escaped = [(); 3].map(|_| pop_up(&mut mole));
+
+            assert_eq!(escaped, [false, false, true], "{damage} damage");
+            assert_eq!(mole.hp, config.mole_hp - damage, "damage lasts");
+        }
+    }
+
+    #[test]
+    fn a_new_mole_moves_in_after_an_escape_with_its_own_pop_ups() {
+        let config = GameConfig::for_level(Difficulty::Hard, 1);
+        let mut mole = Mole {
+            hole_index: 4,
+            ..mole_with(&config)
+        };
+        mole.hit(50, mole.stage_started_at);
+        while !pop_up(&mut mole) {}
+        let left_at = mole.stage_ends_at;
+
+        mole.replace_escaped(&config, "Dot".into());
+
+        assert_eq!((mole.name.as_str(), mole.hole_index), ("Dot", 4));
+        assert_eq!((mole.hp, mole.has_saucepan), (config.mole_hp, true));
+        assert_eq!((mole.stage, mole.height), (MoleStage::Down, 0.0));
+        assert_eq!(mole.stage_started_at, left_at);
+        let down = mole.stage_ends_at - left_at;
+        assert!(mole.timings.down.contains(&down));
+        for _ in 1..config.pop_ups_per_mole {
+            assert!(!pop_up(&mut mole));
+        }
+        assert!(pop_up(&mut mole));
     }
 
     #[test]
@@ -490,6 +559,7 @@ mod tests {
         let mut mole = mole_after(MoleStage::Down);
         mole.name = "Diana".into();
         mole.timings.up = millis(2100)..=millis(2100);
+        mole.pop_ups_left = 3;
         let mut listener = Listener::new();
 
         // the second time round it's hit, and the third time that no longer counts

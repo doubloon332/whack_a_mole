@@ -276,7 +276,10 @@ mod tests {
 
     #[tokio::test]
     async fn every_game_is_reported_once_and_the_same_seeds_always_go_the_same() {
-        let fixtures = vec![short_game(1), short_game(2), short_game(3)];
+        let fixtures = Difficulty::ALL.map(|difficulty| Fixture {
+            difficulty,
+            ..short_game(1)
+        });
         let mut expected = vec![];
         for fixture in &fixtures {
             let finding = Finding::Game(play(*fixture).await);
@@ -286,7 +289,7 @@ mod tests {
         }
         let (finding_tx, mut finding_rx) = mpsc::channel(10);
 
-        play_all(fixtures, finding_tx).await;
+        play_all(fixtures.to_vec(), finding_tx).await;
 
         // in whatever order they finished
         while let Some(finding) = finding_rx.recv().await {

@@ -519,14 +519,13 @@ impl Game {
             }
             return;
         }
-        for mole in &mut self.moles {
-            let update = mole.update(now);
-            board_changed |= update.looks_changed || update.escapes > 0;
-            self.escapes = self.escapes.saturating_add(update.escapes);
-            for _ in 0..update.escapes {
-                self.event_buffer.push(GameEvent::MoleEscaped {
-                    name: mole.name.clone(),
-                });
+        for index in 0..self.moles.len() {
+            let mut update = self.moles[index].update(now);
+            board_changed |= update.looks_changed;
+            // more than once only if this tick is very late
+            while update.escaped {
+                self.replace_escaped(index);
+                update = self.moles[index].update(now);
             }
         }
         if self.has_lost() {
@@ -542,6 +541,23 @@ impl Game {
         } else if board_changed {
             self.queue_board_update();
         }
+    }
+
+    // count a mole that's got away for good, and let another have its hole
+    fn replace_escaped(&mut self, index: usize) {
+        self.escapes += 1;
+        let mole = &self.moles[index];
+        tracing::info!(
+            hole = mole.hole_index,
+            mole = %mole.name,
+            state = "escaped",
+            escapes_left = self.config.max_escapes.saturating_sub(self.escapes)
+        );
+        self.event_buffer.push(GameEvent::MoleEscaped {
+            name: mole.name.clone(),
+        });
+        let name = self.get_mole_name();
+        self.moles[index].replace_escaped(&self.config, name);
     }
 
     // queue the current board to be sent to the Renderer on the next tick, in place of any board
@@ -1167,6 +1183,7 @@ mod tests {
         other.hole_index = 1;
         other.stage = MoleStage::Sinking;
         other.stage_ends_at = now;
+        other.pop_ups_left = 0;
         game.moles.push(other);
         click(&mut game, 10);
         game.handle_key_event(KeyCode::Enter.into(), Instant::now());
@@ -1182,7 +1199,10 @@ mod tests {
         ));
         game.update_board(end);
         assert_eq!(game.overlay, Some(Overlay::LevelCleared { level: 1 }));
-        assert_eq!((game.score, game.escapes), (1500, 49));
+        assert_eq!(
+            (game.score, game.escapes),
+            (1500, game.config.max_escapes - 1)
+        );
         click(&mut game, 2);
         press(&mut game, ' ');
         assert_eq!(game.overlay, Some(Overlay::LevelCleared { level: 1 }));
@@ -1208,7 +1228,8 @@ mod tests {
                 }
                 (Overlay::Won { score: 12500 }, GameEvent::Won)
             } else {
-                game.escapes = 49;
+                game.escapes = game.config.max_escapes - 1;
+                game.moles[0].pop_ups_left = 0;
                 game.moles[0].stage = MoleStage::Sinking;
                 game.moles[0].stage_ends_at = now;
                 (
@@ -1452,19 +1473,14 @@ mod tests {
             listener.lines(),
             [
                 "GAME Click 2,2 → Easy chosen → level 1 once its mole is whacked",
-                "GAME Level 1 started, 5 moles, 15 to whack, 50 escapes allowed",
+                "GAME Level 1 started, 5 moles, 15 to whack, 3 escapes allowed",
             ]
         );
 
         for (level, whacks, escapes, expected) in [
             (2, 100, 0, "Level 2 cleared → show card, moles paused"),
             (5, 100, 0, "Level 5 cleared → game won, moles paused"),
-            (
-                3,
-                0,
-                50,
-                "Level 3 lost, 50 escapes → show card, moles paused",
-            ),
+            (3, 0, 3, "Level 3 lost, 3 escapes → show card, moles paused"),
         ] {
             let now = Instant::now();
             game.start_level(level, now);
@@ -1633,38 +1649,84 @@ mod tests {
         assert_eq!(game.event_buffer.len(), 3);
     }
 
+    // give a mole stages of a second each, starting from now, with its last pop-up still to come
+    fn about_to_leave(mole: &mut Mole, now: Instant) {
+        let second = Duration::from_secs(1);
+        mole.timings.down = second..=second;
+        mole.timings.rise = second;
+        mole.timings.up = second..=second;
+        mole.timings.sink = second;
+        mole.stage_ends_at = now + second;
+        mole.pop_ups_left = 1;
+    }
+
     #[test]
-    fn late_tick_counts_each_sink_once_and_keeps_the_same_injured_mole() {
+    fn a_mole_that_goes_down_for_the_last_time_escapes_and_another_moves_in() {
         let mut game = target_game();
-        game.config.max_escapes = 1;
-        let mole = &mut game.moles[0];
-        let step = Duration::from_secs(1);
-        mole.timings.down = step..=step;
-        mole.timings.rise = step;
-        mole.timings.up = step..=step;
-        mole.timings.sink = step;
-        let up = mole.stage_ends_at + step;
-        game.update_board(up);
+        let now = Instant::now();
+        let second = Duration::from_secs(1);
+        about_to_leave(&mut game.moles[0], now);
+        game.update_board(now + second * 2);
         click(&mut game, 2);
         game.event_buffer.clear();
-        game.panel_update_buffer.clear();
-        game.update_board(up + step * 8);
-        game.update_board(up + step * 8);
-        assert_eq!(last_board(&game).escapes, 2);
-        assert_eq!(last_board(&game).max_escapes, 1);
+        game.mole_names = vec!["Dot".into()];
+
+        game.update_board(now + second * 4 - Duration::from_millis(1));
+        assert_eq!(game.event_buffer, []);
+        assert_eq!(game.moles[0].name, "Pip");
+        let mut listener = Listener::new();
+        game.update_board(now + second * 4);
+
+        assert_eq!(
+            game.event_buffer,
+            [GameEvent::MoleEscaped { name: "Pip".into() }]
+        );
+        assert_eq!(
+            listener.lines(),
+            ["GAME Hole 0, Pip escaped, 2 escapes left"]
+        );
+        let board = last_board(&game);
+        assert_eq!((board.escapes, board.whacks, board.score), (1, 0, 0));
+        assert_eq!(board.holes[0].mole_height, 0.0);
+        let mole = &game.moles[0];
+        assert_eq!((mole.name.as_str(), mole.hole_index), ("Dot", 0));
+        assert_eq!(mole.hp, game.config.mole_hp);
+    }
+
+    #[test]
+    fn a_mole_with_pop_ups_left_does_not_escape() {
+        let mut game = target_game();
+        let now = Instant::now();
+        about_to_leave(&mut game.moles[0], now);
+        game.moles[0].pop_ups_left = 2;
+
+        game.update_board(now + Duration::from_secs(5));
+
+        assert_eq!(game.event_buffer, []);
+        assert_eq!(game.moles[0].name, "Pip");
+    }
+
+    #[test]
+    fn a_late_tick_counts_an_escape_once_and_the_new_mole_is_not_late() {
+        let mut game = target_game();
+        let now = Instant::now();
+        about_to_leave(&mut game.moles[0], now);
+        game.config.max_escapes = 1;
+        let left_at = now + Duration::from_secs(4);
+
+        let late = left_at + game.config.mole_timings.down.start().mul_f32(0.5);
+        game.update_board(late);
+        game.update_board(late);
+
+        assert_eq!(last_board(&game).escapes, 1);
         assert_eq!(
             game.event_buffer,
             [
                 GameEvent::MoleEscaped { name: "Pip".into() },
-                GameEvent::MoleEscaped { name: "Pip".into() },
                 GameEvent::Lost,
             ]
         );
-        assert_eq!(game.moles[0].name, "Pip");
-        assert_eq!(
-            game.moles[0].hp,
-            game.config.mole_hp - game.config.whacker_damage
-        );
+        assert_eq!(game.moles[0].stage_started_at, left_at);
     }
 
     fn press(game: &mut Game, key: char) {

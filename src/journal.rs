@@ -120,17 +120,18 @@ impl Journal {
             .await
     }
 
-    // Say what arrived, how many more are queuing behind it, and what he'll do next. Hits, misses and
-    // escapes come too often for the Debug panel, so they're only in the log file.
+    // Say what arrived, how many more are queuing behind it, and what he'll do next. Hits and
+    // misses come too often for the Debug panel, so they're only in the log file.
     fn trace_event(&self, event: &GameEvent, lines: usize, now: Instant) {
         let waiting = self.event_rx.len();
         let name = match event {
-            GameEvent::MoleHit { .. } | GameEvent::Missed | GameEvent::MoleEscaped { .. } => {
+            GameEvent::MoleHit { .. } | GameEvent::Missed => {
                 tracing::debug!(?event, state = "received", waiting, lines);
                 return;
             }
             GameEvent::LevelStarted { .. } => "LevelStarted",
             GameEvent::MoleWhacked { .. } => "MoleWhacked",
+            GameEvent::MoleEscaped { .. } => "MoleEscaped",
             GameEvent::LevelCleared => "LevelCleared",
             GameEvent::Won => "Won",
             GameEvent::Lost => "Lost",
@@ -262,8 +263,8 @@ fn describe(event: &GameEvent) -> Option<TextEntry> {
         GameEvent::LevelStarted { level } => (TextStyle::Level, format!("Level {level}")),
         GameEvent::MoleHit { name, damage, .. } => return Some(describe_hit(name, *damage)),
         GameEvent::MoleWhacked { name } => (TextStyle::Whacked, format!("{name} whacked!")),
-        // too many of these, they drown out the rest
-        GameEvent::MoleEscaped { .. } | GameEvent::Missed => return None,
+        GameEvent::MoleEscaped { name } => (TextStyle::Escaped, format!("{name} escaped!")),
+        GameEvent::Missed => return None, // too many of these, they drown out the rest
         GameEvent::LevelCleared => return None, // the card says so
         GameEvent::Won => (TextStyle::Won, String::from("You win!")),
         GameEvent::Lost => (TextStyle::Lost, String::from("You lose!")),
@@ -378,13 +379,10 @@ mod tests {
     }
 
     #[test]
-    fn misses_and_escapes_are_not_written_up() {
-        let name = String::from("Gerald");
-        for event in [GameEvent::Missed, GameEvent::MoleEscaped { name }] {
-            let entries = new_journal().write_up(&event, Instant::now());
+    fn misses_are_not_written_up() {
+        let entries = new_journal().write_up(&GameEvent::Missed, Instant::now());
 
-            assert_eq!(entries, [], "{event:?}");
-        }
+        assert_eq!(entries, []);
     }
 
     #[test]
@@ -409,6 +407,11 @@ mod tests {
                 GameEvent::MoleWhacked { name: name() },
                 TextStyle::Whacked,
                 "Gerald whacked!",
+            ),
+            (
+                GameEvent::MoleEscaped { name: name() },
+                TextStyle::Escaped,
+                "Gerald escaped!",
             ),
             (GameEvent::Won, TextStyle::Won, "You win!"),
         ] {
@@ -594,11 +597,12 @@ mod tests {
 
     #[tokio::test]
     async fn messages_are_traced_with_how_many_are_waiting_and_what_he_does_next() {
-        let name = String::from("Pip");
+        let name = || String::from("Pip");
         let lines = traces_of(&[
             hit("Pip"),
             GameEvent::Missed,
-            GameEvent::MoleWhacked { name },
+            GameEvent::MoleWhacked { name: name() },
+            GameEvent::MoleEscaped { name: name() },
             GameEvent::Won,
             GameEvent::Lost,
         ])
@@ -607,7 +611,8 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "JOURNAL MoleWhacked received, 2 waiting → 1 line for Renderer",
+                "JOURNAL MoleWhacked received, 3 waiting → 1 line for Renderer",
+                "JOURNAL MoleEscaped received, 2 waiting → 1 line for Renderer",
                 "JOURNAL Won received, 1 waiting → 1 line for Renderer",
                 "JOURNAL Singing, 8 lines left, next in 2.0s",
                 "JOURNAL Lost received, 0 waiting → 2 lines for Renderer",
