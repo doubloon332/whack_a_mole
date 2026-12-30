@@ -70,6 +70,7 @@ impl Point {
 struct KnownMole {
     seen_at: Duration, // when they noticed it
     hits_left: u32, // as far as they know, counting every click as a hit until they see otherwise
+    is_leaving: bool, // it has its suitcase, so it'll escape if it isn't whacked this time
 }
 
 // something that happened at a hole, which takes a moment to sink in
@@ -82,8 +83,8 @@ struct Sight {
 
 #[derive(Debug, Clone, Copy)]
 enum SightKind {
-    Mole(MoleLook), // it came up or looks different
-    Nothing,        // it's gone or been whacked
+    Mole { look: MoleLook, is_leaving: bool }, // it came up or looks different
+    Nothing,                                   // it's gone or been whacked
     Landing { hit: bool },
 }
 
@@ -228,7 +229,9 @@ impl Person {
             let look = can_whack.then_some(hole.mole_look);
             if look != self.spots[i].on_screen {
                 self.spots[i].on_screen = look;
-                self.see(i, look.map_or(SightKind::Nothing, SightKind::Mole), now);
+                let is_leaving = hole.leaving.is_some(); // the same for as long as it's up
+                let mole = |look| SightKind::Mole { look, is_leaving };
+                self.see(i, look.map_or(SightKind::Nothing, mole), now);
             }
         }
         if let Some(impact) = board.whacker.and_then(|whacker| whacker.impact)
@@ -295,13 +298,14 @@ impl Person {
         let is_old = sight.shown_at <= spot.clicked_at;
         match sight.kind {
             SightKind::Nothing => spot.mole = None,
-            SightKind::Mole(look) => {
+            SightKind::Mole { look, is_leaving } => {
                 let hits_left = hits_needed(&self.config, look);
                 match &mut spot.mole {
                     None => {
                         spot.mole = Some(KnownMole {
                             seen_at: now,
                             hits_left,
+                            is_leaving,
                         });
                     }
                     // a mole winces the same however many hits it's had, so they go by their own count
@@ -326,17 +330,23 @@ impl Person {
         }
     }
 
-    // the mole to go for next: the one they've started on, or else whichever is quickest to finish off
+    // the mole to go for next: the one they've started on, or else one that's leaving, or else whichever
+    // is quickest to finish off
     fn choose_hole(&self, now: Duration, holes: &[Rect]) -> Option<usize> {
+        let is_staying = |hole: &usize| {
+            let mole = self.spots[*hole].mole.as_ref();
+            mole.is_none_or(|mole| !mole.is_leaving)
+        };
         let is_target = |hole: &usize| {
             let mole = self.spots[*hole].mole.as_ref();
             mole.is_some_and(|mole| mole.hits_left > 0)
         };
         self.over_mole.filter(is_target).or_else(|| {
             let cost = |hole: &usize| self.cost_of(*hole, now, holes[*hole]);
-            (0..self.spots.len())
-                .filter(is_target)
-                .min_by(|a, b| cost(a).total_cmp(&cost(b)))
+            (0..self.spots.len()).filter(is_target).min_by(|a, b| {
+                let by_cost = cost(a).total_cmp(&cost(b));
+                is_staying(a).cmp(&is_staying(b)).then(by_cost)
+            })
         })
     }
 
@@ -733,6 +743,49 @@ mod tests {
         for (a, b) in pairs {
             assert_eq!(a.hole, b.hole, "{a:?} {b:?}");
         }
+    }
+
+    #[test]
+    fn goes_for_a_mole_that_is_leaving_before_a_nearer_one() {
+        let mut person = person(AVERAGE);
+        let holes = [Rect::new(0, 0, 13, 4), Rect::new(60, 0, 13, 4)];
+        let known = |is_leaving| KnownMole {
+            seen_at: Duration::ZERO,
+            hits_left: 2,
+            is_leaving,
+        };
+        for (is_leaving, expected) in [(false, 0), (true, 1)] {
+            person.spots = [false, is_leaving]
+                .map(|is_leaving| Spot {
+                    mole: Some(known(is_leaving)),
+                    ..Spot::default()
+                })
+                .to_vec();
+            assert_eq!(person.choose_hole(Duration::ZERO, &holes), Some(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn notices_a_mole_that_is_leaving() {
+        let mut table = Table::new(1, 80, 24).await.skipping_pictures();
+        let mut person = person(AVERAGE);
+        let mut noticed = 0;
+        while table.elapsed() < Duration::from_secs(40) {
+            // just watching, so that some of them get to their last pop-up
+            if table.overlay().is_some() {
+                person.play(&mut table);
+            } else {
+                if person.spots.is_empty() {
+                    person.start_level(&table);
+                }
+                person.look(&table);
+                person.notice(table.elapsed());
+                let moles = person.spots.iter().filter_map(|spot| spot.mole.as_ref());
+                noticed = noticed.max(moles.filter(|mole| mole.is_leaving).count());
+            }
+            table.tick().await;
+        }
+        assert!(noticed > 0);
     }
 
     #[tokio::test]

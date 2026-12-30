@@ -1,10 +1,10 @@
 // GameDisplay - Owned by Renderer; takes a BoardSnapshot and draws it as text art
 
 use crate::animation::{
-    AIMED_DIRT, AIMED_GRASS, BLACK_EYE, BLADE, BLADE_EDGE, BLADE_SHINE, CLANG, CLANG_COLOR,
+    AIMED_DIRT, AIMED_GRASS, ALERT, BLACK_EYE, BLADE, BLADE_EDGE, BLADE_SHINE, CLANG, CLANG_COLOR,
     FIRST_STAR_FRAME, INJURED_FUR, NUM_STARS, POINTS, SAUCEPAN_DISTANCE, SAUCEPAN_FRAMES,
-    SAUCEPAN_TURNS, SHAFT, SNORE, STAR_TURN, STARS, WHACKED_FACE, WHACKED_FUR, WINCING_FACE,
-    WINCING_FUR,
+    SAUCEPAN_TURNS, SHAFT, SNORE, STAR_TURN, STARS, SUITCASE, SUITCASE_HANDLE, SUITCASE_STRAP,
+    WHACKED_FACE, WHACKED_FUR, WINCING_FACE, WINCING_FUR,
 };
 use crate::message_format::{BoardLayout, BoardSnapshot, MoleLook};
 use crate::whacker_display;
@@ -15,6 +15,7 @@ use ratatui::{
     style::{Color, Style},
 };
 
+use std::collections::HashSet;
 use std::f32::consts::TAU;
 
 pub const GRASS: Color = Color::Indexed(82);
@@ -182,6 +183,20 @@ impl HoleArt {
         self.mole.len() as u16 + u16::from(!self.front.is_empty())
     }
 
+    // What the mole carries when it's leaving, as wide as there's room for beside it. It stands level
+    // with the mole's feet.
+    fn suitcase(&self) -> &'static [&'static str] {
+        match self.width() {
+            _ if self.mole.len() == 1 => &["█"],
+            0..9 => &["∩", "█"],
+            9..13 if self.mole.len() == 2 => &["╭╮", "██"],
+            9..17 => &[" ∩ ", "█┃█"],
+            17..27 => &[" ╭╮ ", "█┃┃█"],
+            27..35 => &[" ╭─╮ ", "█┃█┃█", "█┃█┃█"],
+            _ => &["  ╭─╮  ", "█┃███┃█", "█┃███┃█", "█┃███┃█"],
+        }
+    }
+
     // a line shows once it's at least half way out, so rising & sinking mirror each other
     fn visible_lines(&self, mole_height: f32) -> usize {
         (mole_height * self.mole.len() as f32).round() as usize
@@ -245,6 +260,69 @@ fn with_expression(row: &str, look: MoleLook) -> String {
             _ => c,
         })
         .collect()
+}
+
+// the suitcase of a mole that's about to escape, and an outline around them both, flashing to catch the
+// player's eye
+fn draw_leaving(
+    buf: &mut Buffer,
+    garden: Rect,
+    hole: Rect,
+    art: &HoleArt,
+    visible: usize,
+    frame: u32,
+) {
+    let opening = hole.y + art.mole.len() as u16 - 1;
+    let top = opening + 1 - visible as u16;
+    let mut inside = HashSet::new(); // the cells that the mole & suitcase take up
+
+    for (y, row) in (top..).zip(&art.mole[..visible]) {
+        let width = row.chars().count() as u16;
+        let left = hole.x + hole.width / 2 - width / 2;
+        inside.extend(Rect::new(left, y, width, 1).positions());
+    }
+    // there's no room for one beside the very smallest
+    if hole.width > 1 {
+        let suitcase = art.suitcase();
+        let first_line = art.mole.len() - suitcase.len(); // of the mole's, to be level with
+        for (y, row) in (top + first_line as u16..=opening).zip(suitcase) {
+            let left = hole.right() - row.chars().count() as u16;
+            for (x, c) in (left..).zip(row.chars()).filter(|(_, c)| *c != ' ') {
+                let (fg, bg) = match c {
+                    '█' => (SUITCASE, Color::Reset),
+                    '┃' => (SUITCASE_STRAP, SUITCASE),
+                    _ => (SUITCASE_HANDLE, Color::Reset),
+                };
+                buf[(x, y)].set_char(c).set_fg(fg).set_bg(bg);
+                inside.insert(Position::new(x, y));
+            }
+        }
+    }
+
+    // behind whatever's there already, so that it doesn't hide anything
+    let color = ALERT[frame as usize % ALERT.len()];
+    let around = Rect {
+        x: hole.x.saturating_sub(1),
+        y: top.saturating_sub(1),
+        width: hole.width + 2,
+        height: visible as u16 + 1,
+    };
+    for position in around.intersection(garden).positions() {
+        if inside.contains(&position) {
+            continue;
+        }
+        let Position { x, y } = position;
+        let is_beside = [x.wrapping_sub(1), x + 1]
+            .into_iter()
+            .any(|x| inside.contains(&Position::new(x, y)));
+        let is_above = inside.contains(&Position::new(x, y + 1));
+        let cell = &mut buf[position];
+        if is_above && !is_beside && cell.symbol() == " " {
+            cell.set_char('▄').set_fg(color); // as thick as the sides, as cells are twice as tall as wide
+        } else if is_above || is_beside {
+            cell.set_bg(color);
+        }
+    }
 }
 
 // dizzy stars circling a whacked mole's head, and what it was worth
@@ -350,6 +428,12 @@ impl GameDisplay {
         }
 
         // everything below goes on top of all the holes
+        for (hole, &hole_area) in snapshot.holes.iter().zip(&layout.holes) {
+            let visible = art.visible_lines(hole.mole_height);
+            if let Some(frame) = hole.leaving.filter(|_| visible > 0) {
+                draw_leaving(buf, area, hole_area, art, visible, frame);
+            }
+        }
         if let Some(whacker) = &snapshot.whacker {
             if let Some(hole) = layout.hole_at(whacker.mouse) {
                 light_up(buf, layout.holes[hole]);
@@ -905,6 +989,79 @@ mod tests {
                 assert!(width == 3 || !pictures.contains(&buf), "frame {frame}");
                 pictures.push(buf);
             }
+        }
+    }
+
+    // a board with one mole up, on its way out for good
+    fn board_with_suitcase(num_holes: u64, raised: usize, frame: u32) -> BoardSnapshot {
+        let mut snapshot = board(num_holes, |i| if i == raised { 1.0 } else { 0.0 });
+        snapshot.holes[raised].leaving = Some(frame);
+        snapshot
+    }
+
+    fn is_alert(cell: &ratatui::buffer::Cell) -> bool {
+        ALERT.contains(&cell.fg) || ALERT.contains(&cell.bg)
+    }
+
+    #[test]
+    fn a_mole_on_its_last_pop_up_has_a_flashing_outline_that_hides_nothing_at_every_size() {
+        for art in HOLE_ART.iter().chain([&TINY_HOLE_ART]) {
+            let panel = Rect::new(0, 0, art.width() + MIN_GAP, art.height() + 1);
+            let plain = draw_buffer(panel, &board(1, |_| 1.0));
+            let [on, off] =
+                [0, 1].map(|frame| draw_buffer(panel, &board_with_suitcase(1, 0, frame)));
+
+            assert_ne!(on, off, "it flashes");
+            for picture in [&on, &off] {
+                let outline = picture.content.iter().filter(|cell| is_alert(cell)).count();
+                assert!(outline >= art.mole.len(), "{}: {outline}", art.width());
+                for position in panel.positions().filter(|p| plain[*p].fg == FACE) {
+                    assert_eq!(picture[position], plain[position], "its face");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_suitcase_is_part_of_the_hole_it_belongs_to() {
+        for panel in [GARDEN, Rect::new(0, 0, 70, 25), Rect::new(0, 0, 118, 39)] {
+            for num_holes in MIN_HOLES..=MAX_HOLES {
+                for raised in 0..num_holes as usize {
+                    let mut buf = Buffer::empty(panel);
+                    let snapshot = board_with_suitcase(num_holes, raised, 0);
+                    let layout = GameDisplay::new().draw(&mut buf, panel, &snapshot);
+
+                    let is_suitcase = |p: &Position| buf[*p].fg == SUITCASE;
+                    let suitcase: Vec<_> = panel.positions().filter(is_suitcase).collect();
+                    assert!(!suitcase.is_empty(), "{raised}/{num_holes}");
+                    for position in suitcase {
+                        assert_eq!(layout.hole_at(position), Some(raised), "{num_holes}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_outline_stays_in_the_garden_and_goes_when_the_mole_does() {
+        for (width, height) in [(46, 14), (70, 25), (118, 39), (3, 3), (1, 1)] {
+            let garden = Rect::new(5, 5, width, height);
+            let mut snapshot = board(8, |_| 1.0);
+            for hole in &mut snapshot.holes {
+                hole.leaving = Some(0);
+            }
+            let mut buf = Buffer::empty(Rect::new(0, 0, width + 10, height + 10));
+            GameDisplay::new().draw(&mut buf, garden, &snapshot);
+            for position in buf.area.positions().filter(|p| !garden.contains(*p)) {
+                assert_eq!(buf[position], Default::default(), "{position}");
+            }
+
+            for hole in &mut snapshot.holes {
+                hole.mole_height = 0.0;
+            }
+            let mut buf = Buffer::empty(garden);
+            GameDisplay::new().draw(&mut buf, garden, &snapshot);
+            assert!(!buf.content.iter().any(is_alert));
         }
     }
 

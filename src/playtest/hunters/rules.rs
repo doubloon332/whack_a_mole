@@ -102,6 +102,13 @@ impl Occupant {
             self.since = now;
             self.pop_ups += u32::from(m.stage == MoleStage::Rising);
         }
+        let is_leaving = self.pop_ups == config.pop_ups_per_mole;
+        if m.leaving.is_some() != is_leaving {
+            return Err((
+                "Moles are packed for their last pop-up and no other",
+                format!("{} on pop-up {}, {:?}", m.name, self.pop_ups, m.leaving),
+            ));
+        }
         let timings = &config.mole_timings;
         let limit = match self.stage {
             MoleStage::Down => *timings.down.end(),
@@ -542,6 +549,7 @@ pub(super) fn check_board_and_layout(
         if h.mole_height != m.height
             || (m.height > 0.0 && h.mole_look != m.look)
             || h.flying_saucepan != m.flying_saucepan
+            || h.leaving != m.leaving
         {
             return Err((
                 "The board shows the right mole",

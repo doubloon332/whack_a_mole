@@ -587,6 +587,7 @@ impl Game {
             hole.mole_height = mole.height;
             hole.mole_look = mole.look;
             hole.flying_saucepan = mole.flying_saucepan;
+            hole.leaving = mole.leaving;
         }
 
         self.panel_update_buffer

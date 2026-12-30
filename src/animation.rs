@@ -36,6 +36,14 @@ pub const SAUCEPAN_DISTANCE: f32 = 0.7;
 pub const CLANG: &str = "CLANG!";
 pub const CLANG_COLOR: Color = Color::Indexed(231);
 
+// A mole on its last pop-up has packed a suitcase, and its outline flashes between two colors. Keep each
+// at 170ms or more: flashing over 3 times a second can cause seizures.
+pub const ALERT_FRAME: Duration = Duration::from_millis(250);
+pub const ALERT: [Color; 2] = [Color::Indexed(197), Color::Indexed(231)];
+pub const SUITCASE: Color = Color::Indexed(33);
+pub const SUITCASE_STRAP: Color = Color::Indexed(226);
+pub const SUITCASE_HANDLE: Color = Color::Indexed(117);
+
 // the spade; its angles are in degrees up from lying flat
 pub const RAISED_ANGLE: f32 = 68.0;
 pub const BLADE: Color = Color::Indexed(252);

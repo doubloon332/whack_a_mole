@@ -1,7 +1,8 @@
 // Mole - defines the moles that get hit with Whacker
 
 use crate::animation::{
-    SAUCEPAN_FRAME, SAUCEPAN_FRAMES, STUNNED_PART, WHACKED_FRAME, WHACKED_FRAMES, WINCE, frame_at,
+    ALERT_FRAME, SAUCEPAN_FRAME, SAUCEPAN_FRAMES, STUNNED_PART, WHACKED_FRAME, WHACKED_FRAMES,
+    WINCE, frame_at,
 };
 use crate::config::{GameConfig, MoleTimings};
 use crate::message_format::MoleLook;
@@ -35,6 +36,8 @@ pub struct Mole {
     pub stage_started_at: Instant,
     pub stage_ends_at: Instant,
     pub pop_ups_left: u32, // after any it's in the middle of; it escapes at the end of the last one
+    pub rose_at: Instant,  // when it last started to
+    pub leaving: Option<u32>, // the frame of its flashing outline, during its last pop-up
     pub height: f32,       // how far out of the hole the mole is, 0.0 (hidden) to 1.0 (fully up)
     pub last_hit_at: Option<Instant>,
     pub was_hit_this_time: bool, // since it last started to rise; only for the Debug panel
@@ -50,7 +53,7 @@ pub struct Mole {
 
 // what happened to a mole during an update
 pub struct MoleUpdate {
-    pub looks_changed: bool, // its height, its reaction to a hit or its flying saucepan
+    pub looks_changed: bool, // its height, reaction to a hit, flashing outline or flying saucepan
     pub escaped: bool,       // it's gone for good, and stays as it is until it's replaced
 }
 
@@ -68,6 +71,8 @@ impl Mole {
             stage_ends_at: now + rng.random_range(timings.down.clone()),
             timings,
             pop_ups_left: config.pop_ups_per_mole,
+            rose_at: now,
+            leaving: None,
             height: 0.0,
             last_hit_at: None,
             was_hit_this_time: false,
@@ -136,13 +141,16 @@ impl Mole {
             }
             self.start_next_stage();
         }
-        let (old_height, old_look) = (self.height, self.look);
+        let (old_height, old_look, old_leaving) = (self.height, self.look, self.leaving);
         self.height = self.height_at(now);
         self.look = self.look_at(now);
+        self.leaving = (self.pop_ups_left == 0)
+            .then(|| frame_at(now.saturating_duration_since(self.rose_at), ALERT_FRAME));
         let saucepan_moved = self.update_saucepan(now);
         MoleUpdate {
             looks_changed: saucepan_moved
                 || self.height != old_height
+                || self.leaving != old_leaving
                 || self.height > 0.0 && self.look != old_look,
             escaped: false,
         }
@@ -176,6 +184,7 @@ impl Mole {
         if stage == MoleStage::Rising {
             self.was_hit_this_time = false;
             self.pop_ups_left = self.pop_ups_left.saturating_sub(1);
+            self.rose_at = self.stage_ends_at;
         }
         self.stage = stage;
         self.stage_started_at = self.stage_ends_at;
@@ -504,6 +513,29 @@ mod tests {
             assert_eq!(escaped, [false, false, true], "{damage} damage");
             assert_eq!(mole.hp, config.mole_hp - damage, "damage lasts");
         }
+    }
+
+    #[test]
+    fn flashes_steadily_throughout_its_last_pop_up_and_never_before() {
+        let mut mole = new_mole();
+        mole.pop_ups_left = 2;
+        assert!(!pop_up(&mut mole));
+        assert_eq!(mole.leaving, None);
+        let rose_at = mole.stage_ends_at;
+
+        for frame in 0.. {
+            let now = rose_at + ALERT_FRAME * frame;
+            if mole.stage == MoleStage::Sinking && now >= mole.stage_ends_at {
+                break;
+            }
+            // even while it's standing still
+            assert!(mole.update(now).looks_changed, "frame {frame}");
+            assert_eq!(mole.leaving, Some(frame));
+        }
+
+        mole.replace_whacked(&GameConfig::default(), "Dot".into(), rose_at);
+        mole.update(rose_at);
+        assert_eq!(mole.leaving, None);
     }
 
     #[test]

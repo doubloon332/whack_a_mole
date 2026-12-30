@@ -105,10 +105,14 @@ async fn a_mole_escapes_once_after_its_last_pop_up_and_is_replaced() {
         for stage in [Rising, Up, Sinking] {
             now += TICK;
             moles[0].stage = stage;
+            moles[0].leaving = (left > 0).then_some(0);
+            assert!(rules.clone().check_moles(&moles, &[], now).is_err());
+            moles[0].leaving = (left == 0).then_some(0);
             rules.check_moles(&moles, &[], now).unwrap();
         }
         now += TICK;
         moles[0].stage = Down;
+        moles[0].leaving = None;
         if left > 0 {
             let too_soon = [escaped(&old)];
             assert!(rules.clone().check_moles(&moles, &too_soon, now).is_err());

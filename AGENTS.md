@@ -21,7 +21,9 @@ between tasks with locks.
 - `game.rs`: rules, input and the 16ms game clock. Messages are buffered and sent on each tick. Only
   `Game::run` reads the real clock, and everything random comes from one seeded generator, so a play
   test can simulate a game and play it again exactly. Keep it that way.
-- `mole.rs`: one mole's stages and timing. The Game passes in the time; moles never read the clock.
+- `mole.rs`: one mole's stages and timing. The Game passes in the time; moles never read the clock. An
+  escape is a mole going back down after its last pop-up without being whacked; it carries a suitcase
+  and has a flashing outline throughout that one, and then the Game puts a new mole in its hole.
 - `whacker.rs`: where the whacker is and how far through a swing. It's only for show; the Game
   decides hits at the click.
 - `whacker_display.rs`: draws the whacker (Bob's spade), the aiming mark, and sparks or dust.
